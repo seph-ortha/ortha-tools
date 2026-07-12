@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+#            __        __
+#      _____/ /___  __/ /___ _
+#     / ___/ __/ / / / / __ `/
+#    (__  ) /_/ /_/ / / /_/ /
+#   /____/\__/\__, /_/\__,_/
+#            /____/
+#
+# Title:            styla
+# Author:           Seph Ortha
+# Date Created:     26th January 2024
+# Last Modified:    2026-07-11 — bulletproof rewrite (pairs with texta 2.x)
+#
+# Description
+#   Higher-level terminal styling built on texta:
+#   titles (figlet when available), borders, spacing.
+#
+# Version: 2.0.0
+#
+# Usage:
+#   styla title <level> <text> [color] [-n...]
+#   styla title line <text> [color] [-n...]
+#   styla border full <char> [color] [-n...]
+#   styla border inner <length> <char> [color] [-n...]
+#   styla space <count> [-n...]
+#   styla --help | -h | --version | -v
+#
+# Title levels: program | main | main_found | main_missing | h1..h5 | line
+#
+set -u
+
+VERSION="2.0.0"
+
+# ---------------------------------------------------------------------------
+# Bootstrap
+# ---------------------------------------------------------------------------
+_styla_find_texta() {
+    if command -v texta >/dev/null 2>&1; then
+        TEXTA=$(command -v texta)
+        return 0
+    fi
+    local here
+    here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    if [[ -x "$here/texta" ]]; then
+        TEXTA="$here/texta"
+        return 0
+    fi
+    return 1
+}
+
+if ! _styla_find_texta; then
+    printf 'ERROR: styla requires texta (not found in PATH or %s).\n' \
+        "$(dirname "${BASH_SOURCE[0]}")" >&2
+    exit 1
+fi
+
+# Safe width (never hang tput off-tty)
+_styla_width() {
+    local w=${COLUMNS:-}
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        if [[ -t 1 ]]; then
+            w=$(tput cols 2>/dev/null || true)
+        fi
+    fi
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        w=80
+    fi
+    printf '%s' "$w"
+}
+
+TWIDTH=$(_styla_width)
+HAS_FIGLET=false
+command -v figlet >/dev/null 2>&1 && HAS_FIGLET=true
+
+# Colors: only call tput when useful
+_styla_tput() {
+    if [[ -t 1 ]] || [[ -n "${STYLA_FORCE_COLOR:-}" ]]; then
+        # shellcheck disable=SC2086
+        tput "$@" 2>/dev/null || true
+    fi
+}
+
+NORM=$(_styla_tput sgr0)
+# Semantic colours (256-colour when available)
+COLOR_SUCCESS=$(_styla_tput setaf 46)
+COLOR_ERROR=$(_styla_tput setaf 160)
+COLOR_WARNING=$(_styla_tput setaf 202)
+COLOR_ALERT=$(_styla_tput setaf 202)
+COLOR_FOUND=$(_styla_tput setaf 46)
+COLOR_MISSING=$(_styla_tput setaf 160)
+COLOR_DEFAULT=$(_styla_tput setaf 81)
+
+# Figlet font preferences → fallbacks (many systems only ship a few)
+declare -a FONT_PROGRAM=(larry3d slant big standard small)
+declare -a FONT_MAIN=(slant big standard small)
+declare -a FONT_H1=(smslant slant standard small)
+declare -a FONT_H2=(cyberlarge slant standard small)
+declare -a FONT_H3=(cybermedium slant standard small)
+declare -a FONT_H4=(cybersmall small standard)
+declare -a FONT_H5=(small standard)
+declare -a FONT_H6=(small standard)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+die() {
+    printf 'ERROR: styla: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+            __        __
+      _____/ /___  __/ /___ _
+     / ___/ __/ / / / / __ `/
+    (__  ) /_/ /_/ / / /_/ /
+   /____/\__/\__, /_/\__,_/
+            /____/
+
+Title:     styla
+Author:    Seph Ortha
+Version:   2.0.0
+Depends:   texta (required), figlet (optional — block titles)
+
+Usage:
+  styla title <level> <text> [color] [newline_marker]
+  styla title line <text> [color] [newline_marker]
+  styla border full <char> [color] [newline_marker]
+  styla border inner <length> <char> [color] [newline_marker]
+  styla space <count>
+  styla -h | --help
+  styla -v | --version
+
+Title levels:
+  program   large program banner (figlet if available)
+  main      main heading
+  main_found / main_missing
+  h1..h5    decreasing heading sizes
+  line      single centred text line (no figlet)
+
+Notes:
+  - color may be a raw ANSI sequence (e.g. from tput setaf N)
+  - trailing newline_marker (e.g. "\n") adds an extra blank line (legacy)
+  - extra -n / -nn flags are forwarded to texta
+  - STYLA_FORCE_COLOR=1 forces colour even when not a TTY
+EOF
+}
+
+# Pick first figlet font that exists
+pick_figlet_font() {
+    local -n _candidates=$1
+    local f
+    for f in "${_candidates[@]}"; do
+        [[ -z "$f" ]] && continue
+        if figlet -f "$f" -I 1 >/dev/null 2>&1; then
+            printf '%s' "$f"
+            return 0
+        fi
+    done
+    # last resort: default font
+    printf '%s' "standard"
+}
+
+# Run texta with PATH-safe binary
+run_texta() {
+    "$TEXTA" "$@"
+}
+
+# Normalize optional trailing newline marker (legacy 5th/6th arg "\n")
+wants_extra_newline() {
+    local marker=${1:-}
+    [[ -z "$marker" ]] && return 1
+    # literal \n or real newline or -n flag already handled separately
+    [[ "$marker" == $'\n' || "$marker" == '\n' || "$marker" == "\\n" ]]
+}
+
+# ---------------------------------------------------------------------------
+# Title
+# ---------------------------------------------------------------------------
+styla_title() {
+    local level=${1:-}
+    local text=${2:-}
+    local color=${3:-$COLOR_DEFAULT}
+    local nl_marker=${4:-}
+    local font banner plain extra_nl=false
+
+    [[ -n "$level" ]] || die "title requires a level (program|main|h1|…|line)."
+    # line subcommand: styla title line TEXT [color] [nl]
+    if [[ "$level" == "line" ]]; then
+        [[ -n "$text" ]] || die "title line requires text."
+        run_texta center full "${color}${text}${NORM}" -inline
+        printf '\n'
+        wants_extra_newline "$nl_marker" && printf '\n'
+        return 0
+    fi
+
+    [[ -n "$text" ]] || die "title requires text."
+
+    # Colour: explicit arg wins, else semantic defaults for found/missing
+    if [[ -n "${3:-}" ]]; then
+        color=$3
+    else
+        case "$level" in
+            main_found)   color=$COLOR_FOUND ;;
+            main_missing) color=$COLOR_MISSING ;;
+            *)            color=$COLOR_DEFAULT ;;
+        esac
+    fi
+
+    wants_extra_newline "$nl_marker" && extra_nl=true
+
+    if $HAS_FIGLET; then
+        case "$level" in
+            program)      font=$(pick_figlet_font FONT_PROGRAM) ;;
+            main|main_found|main_missing|h1) font=$(pick_figlet_font FONT_H1) ;;
+            h2)           font=$(pick_figlet_font FONT_H2) ;;
+            h3)           font=$(pick_figlet_font FONT_H3) ;;
+            h4)           font=$(pick_figlet_font FONT_H4) ;;
+            h5)           font=$(pick_figlet_font FONT_H5) ;;
+            h6)           font=$(pick_figlet_font FONT_H6) ;;
+            *)            die "Unknown title level '$level'." ;;
+        esac
+
+        # Prefer texta title mode when available (cleaner alignment)
+        if run_texta title "$font" "$text" -centre full "$color" 2>/dev/null; then
+            :
+        else
+            # Fallback: figlet piped into texta center full
+            banner=$(figlet -f "$font" -- "$text" 2>/dev/null || figlet -f "$font" "$text")
+            run_texta center full "${color}${banner}${NORM}"
+        fi
+    else
+        # No figlet: plain centred text + soft hint once per level family
+        plain="${color}${text}${NORM}"
+        run_texta center full "$plain"
+        run_texta center full "${NORM}(install figlet for block titles)"
+    fi
+
+    $extra_nl && printf '\n'
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Border
+# ---------------------------------------------------------------------------
+styla_border() {
+    local kind=${1:-}
+    local a=${2:-} b=${3:-} c=${4:-} d=${5:-}
+    local char color nl_marker length
+    local extra_nl=false
+
+    case "$kind" in
+        full)
+            # styla border full <char> [color] [nl]
+            char=${a:--}
+            color=${b:-}
+            nl_marker=${c:-}
+            wants_extra_newline "$nl_marker" && extra_nl=true
+            if [[ -n "$color" && "$color" != $'\n' && "$color" != '\n' && "$color" != "\\n" ]]; then
+                run_texta repeat full "$char" "$color" -inline
+            else
+                run_texta repeat full "$char" -inline
+            fi
+            printf '\n'
+            $extra_nl && printf '\n'
+            ;;
+        inner)
+            # styla border inner <length> <char> [color] [nl]
+            length=$a
+            char=${b:--}
+            color=${c:-}
+            nl_marker=${d:-}
+            [[ "$length" =~ ^[0-9]+$ ]] || die "border inner requires numeric length."
+            wants_extra_newline "$nl_marker" && extra_nl=true
+            local segment
+            if [[ -n "$color" && "$color" != $'\n' && "$color" != '\n' && "$color" != "\\n" ]]; then
+                segment=$(run_texta repeat "$length" "$char" "$color" -inline)
+            else
+                segment=$(run_texta repeat "$length" "$char" -inline)
+            fi
+            run_texta center full "$segment" -inline
+            printf '\n'
+            $extra_nl && printf '\n'
+            ;;
+        *)
+            die "border kind must be 'full' or 'inner' (got '$kind')."
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Space
+# ---------------------------------------------------------------------------
+styla_space() {
+    local count=${1:-1}
+    [[ "$count" =~ ^[0-9]+$ ]] || die "space requires a non-negative integer count."
+    # Emit count spaces, no trailing newline by default (folda embeds this inline)
+    run_texta repeat "$count" " " -inline
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 1
+    fi
+
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -v|--version)
+            printf 'styla version %s (texta: %s)\n' "$VERSION" "$TEXTA"
+            exit 0
+            ;;
+        title)
+            shift
+            styla_title "$@"
+            ;;
+        border)
+            shift
+            styla_border "$@"
+            ;;
+        space)
+            shift
+            styla_space "$@"
+            ;;
+        *)
+            die "Unknown command '$1'. Try: styla --help"
+            ;;
+    esac
+
+    # Reset terminal attributes when leaving
+    if [[ -t 1 ]]; then
+        tput sgr0 2>/dev/null || true
+    fi
+}
+
+main "$@"

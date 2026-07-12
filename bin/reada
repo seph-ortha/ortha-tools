@@ -1,0 +1,613 @@
+#!/usr/bin/env bash
+#                                 __
+#            ________  ____ _____/ /___ _
+#           / ___/ _ \/ __ `/ __  / __ `/
+#          / /  /  __/ /_/ / /_/ / /_/ /
+#         /_/   \___/\__,_/\__,_/\__,_/
+#
+# Title:            reada
+# Author:           Seph Ortha
+# Date Created:     19th November 2023
+# Last Modified:    2026-07-12 — v2.1 public clean-up
+#
+# Description
+#   Read text files nicely and format output with texta / styla when available.
+#   head / tail / grep / line ranges / info / literature (field search).
+#
+# Version: 2.1.0
+#
+# Usage:
+#   reada <file> [options]                 # pretty-read any text file
+#   reada file <path> [options]            # same, explicit
+#   reada head <path> [n]                  # first n lines (default 20)
+#   reada tail <path> [n]                  # last n lines
+#   reada grep <path> <pattern>            # search lines (coloured)
+#   reada lines <path> <start> [end]       # line range (1-based)
+#   reada info <path>                      # file metadata summary
+#   reada literature <path> [field] [val]  # field/line search in a file
+#   reada -h | --help | -v | --version
+#
+# Options (file / head / tail / grep / lines):
+#   -n N          max lines to show (file mode)
+#   -w | --wrap   wrap long lines to terminal width
+#   -N | --numbers  show line numbers
+#   -r | --raw    no colour / no texta framing
+#   --title STR   custom header title
+#
+# Environment:
+#   READA_FORCE_COLOR=1
+#
+set -u
+
+VERSION="2.1.0"
+
+reada_die() {
+    printf 'ERROR: reada: %s\n' "$*" >&2
+    exit 1
+}
+
+reada_quit() {
+    exit "${1:-0}"
+}
+
+# ---------------------------------------------------------------------------
+# Paths / deps
+# ---------------------------------------------------------------------------
+_READA_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+_reada_find() {
+    local name=$1
+    if command -v "$name" >/dev/null 2>&1; then
+        command -v "$name"
+        return 0
+    fi
+    [[ -x "$_READA_HERE/$name" ]] && { printf '%s' "$_READA_HERE/$name"; return 0; }
+    return 1
+}
+
+TEXTA=$(_reada_find texta) || TEXTA=""
+STYLA=$(_reada_find styla) || STYLA=""
+
+# ---------------------------------------------------------------------------
+# Terminal
+# ---------------------------------------------------------------------------
+_reada_width() {
+    local w=${COLUMNS:-}
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        if [[ -t 1 ]]; then
+            w=$(tput cols 2>/dev/null || true)
+        fi
+    fi
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        w=80
+    fi
+    printf '%s' "$w"
+}
+TWIDTH=$(_reada_width)
+
+_reada_tput() {
+    if [[ -t 1 ]] || [[ -n "${READA_FORCE_COLOR:-}" ]]; then
+        # shellcheck disable=SC2086
+        tput "$@" 2>/dev/null || true
+    fi
+}
+
+NORM=$(_reada_tput sgr0)
+C_NUM=$(_reada_tput setaf 243)
+C_KEY=$(_reada_tput setaf 117)
+C_VAL=$(_reada_tput setaf 120)
+C_TITLE=$(_reada_tput setaf 227)
+C_GREY=$(_reada_tput setaf 243)
+C_WARN=$(_reada_tput setaf 208)
+C_OK=$(_reada_tput setaf 46)
+C_HI=$(_reada_tput setaf 81)
+C_MATCH=$(_reada_tput setaf 226)
+
+RAW=0
+SHOW_NUMBERS=0
+WRAP=0
+MAX_LINES=0
+CUSTOM_TITLE=""
+
+# ---------------------------------------------------------------------------
+# texta / styla wrappers
+# ---------------------------------------------------------------------------
+run_texta() {
+    if [[ -n "$TEXTA" && $RAW -eq 0 ]]; then
+        "$TEXTA" "$@"
+    else
+        case "${1:-}" in
+            center)
+                shift
+                local w=${1:-$TWIDTH} s=${2:-}
+                [[ "$w" == "full" ]] && w=$TWIDTH
+                printf '%s\n' "$s"
+                ;;
+            left)
+                shift
+                local p=${1:-0} s=${2:-}
+                printf '%*s%s\n' "$p" '' "$s"
+                ;;
+            right)
+                shift
+                printf '%s\n' "${2:-}"
+                ;;
+            repeat)
+                shift
+                local n=${1:-1} ch=${2:--} i
+                [[ "$n" == "full" ]] && n=$TWIDTH
+                local out=""
+                for ((i=0;i<n;i++)); do out+="$ch"; done
+                printf '%s\n' "$out"
+                ;;
+            *)
+                shift
+                printf '%s\n' "$*"
+                ;;
+        esac
+    fi
+}
+
+run_styla() {
+    if [[ -n "$STYLA" && $RAW -eq 0 ]]; then
+        "$STYLA" "$@" 2>/dev/null || true
+    fi
+}
+
+header() {
+    local title=${1:-READA}
+    if [[ $RAW -eq 1 ]]; then
+        printf '=== %s ===\n' "$title"
+        return
+    fi
+    run_texta repeat full "─" "$C_HI" 2>/dev/null || run_texta repeat full "-"
+    if [[ -n "$STYLA" ]]; then
+        run_styla title line "$title" "$C_TITLE" 2>/dev/null \
+            || run_texta center full "${C_TITLE}${title}${NORM}"
+    else
+        run_texta center full "${C_TITLE}${title}${NORM}"
+    fi
+    run_texta repeat full "─" "$C_HI" 2>/dev/null || run_texta repeat full "-"
+}
+
+footer() {
+    [[ $RAW -eq 1 ]] && return 0
+    run_texta right 1 "${C_GREY}..reada ${VERSION}${NORM}" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# Help
+# ---------------------------------------------------------------------------
+usage() {
+    cat <<'EOF'
+                                 __
+            ________  ____ _____/ /___ _
+           / ___/ _ \/ __ `/ __  / __ `/
+          / /  /  __/ /_/ / /_/ / /_/ /
+         /_/   \___/\__,_/\__,_/\__,_/
+
+Title:     reada
+Author:    Seph Ortha
+Version:   2.1.0
+Depends:   texta (optional, pretty layout), styla (optional, titles)
+
+Read any text file nicely — head, tail, grep, line ranges, info.
+
+Usage:
+  reada <file> [options]
+  reada file <path> [options]
+  reada head <path> [n]
+  reada tail <path> [n]
+  reada grep <path> <pattern>
+  reada lines <path> <start> [end]
+  reada info <path>
+  reada literature <path> [field_num] [value]
+  reada -h | --help
+  reada -v | --version
+
+File options:
+  -n N            show at most N lines
+  -N, --numbers   line numbers
+  -w, --wrap      wrap to terminal width
+  -r, --raw       plain output (no colour / framing)
+  --title STR     custom header title
+
+Environment:
+  READA_FORCE_COLOR=1
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# File helpers
+# ---------------------------------------------------------------------------
+resolve_path() {
+    local p=$1
+    if [[ -f "$p" ]]; then
+        printf '%s' "$p"
+        return 0
+    fi
+    if [[ -f "./$p" ]]; then
+        printf '%s' "./$p"
+        return 0
+    fi
+    return 1
+}
+
+file_kind() {
+    local f=$1
+    local desc
+    desc=$(file -b -- "$f" 2>/dev/null || echo "unknown")
+    printf '%s' "$desc"
+}
+
+is_probably_text() {
+    local f=$1
+    local mime
+    mime=$(file -b --mime-type -- "$f" 2>/dev/null || echo "")
+    case "$mime" in
+        text/*|application/json|application/xml|application/javascript|inode/x-empty|"")
+            return 0
+            ;;
+        application/octet-stream)
+            if ! LC_ALL=C grep -q $'\0' <<<"$(head -c 8192 "$f" 2>/dev/null || true)"; then
+                return 0
+            fi
+            return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+emit_line() {
+    local num=$1
+    local text=$2
+    local pattern=${3:-}
+    local out prefix=""
+
+    if [[ $SHOW_NUMBERS -eq 1 ]]; then
+        prefix=$(printf '%s%5s%s  ' "$C_NUM" "$num" "$NORM")
+    fi
+
+    if [[ -n "$pattern" && $RAW -eq 0 ]]; then
+        out=$(printf '%s' "$text" | sed -E "s/(${pattern})/${C_MATCH}\1${NORM}/g" 2>/dev/null || printf '%s' "$text")
+    else
+        out=$text
+    fi
+
+    if [[ $WRAP -eq 1 && $RAW -eq 0 ]]; then
+        local width=$TWIDTH
+        [[ $SHOW_NUMBERS -eq 1 ]] && width=$((TWIDTH - 7))
+        (( width < 20 )) && width=20
+        if command -v fold >/dev/null 2>&1; then
+            printf '%s' "$out" | fold -s -w "$width" | while IFS= read -r wl || [[ -n "$wl" ]]; do
+                printf '%s%s\n' "$prefix" "$wl"
+                prefix=$(printf '%s%5s%s  ' "$C_NUM" "" "$NORM")
+                [[ $SHOW_NUMBERS -eq 0 ]] && prefix=""
+            done
+            return 0
+        fi
+    fi
+
+    printf '%s%s\n' "$prefix" "$out"
+}
+
+# ---------------------------------------------------------------------------
+# Modes: general files
+# ---------------------------------------------------------------------------
+cmd_info() {
+    local path=$1
+    local f size lines kind
+    f=$(resolve_path "$path") || reada_die "File not found: $path"
+    size=$(stat -f%z "$f" 2>/dev/null || stat -c%s "$f" 2>/dev/null || echo "?")
+    kind=$(file_kind "$f")
+    if is_probably_text "$f"; then
+        lines=$(wc -l <"$f" | tr -d ' ')
+    else
+        lines="(binary)"
+    fi
+    header "${CUSTOM_TITLE:-FILE INFO}"
+    run_texta left 2 "${C_KEY}path${NORM}     ${C_VAL}${f}${NORM}"
+    run_texta left 2 "${C_KEY}size${NORM}     ${C_VAL}${size} bytes${NORM}"
+    run_texta left 2 "${C_KEY}lines${NORM}    ${C_VAL}${lines}${NORM}"
+    run_texta left 2 "${C_KEY}type${NORM}     ${C_VAL}${kind}${NORM}"
+    run_texta left 2 "${C_KEY}modified${NORM} ${C_VAL}$(stat -f%Sm -t '%Y-%m-%d %H:%M:%S' "$f" 2>/dev/null || stat -c%y "$f" 2>/dev/null | cut -d. -f1)${NORM}"
+    footer
+}
+
+cmd_read_file() {
+    local path=$1
+    local f line num=0 shown=0
+    f=$(resolve_path "$path") || reada_die "File not found: $path"
+
+    if ! is_probably_text "$f"; then
+        header "${CUSTOM_TITLE:-$(basename "$f")}"
+        run_texta center full "${C_WARN}Binary or non-text file${NORM}"
+        run_texta left 2 "${C_GREY}$(file_kind "$f")${NORM}"
+        run_texta left 2 "${C_GREY}Use a hex viewer or specify a text file.${NORM}"
+        footer
+        reada_quit 1
+        return 1
+    fi
+
+    header "${CUSTOM_TITLE:-$(basename "$f")}"
+    if [[ $RAW -eq 0 ]]; then
+        printf '  %s%s%s\n\n' "$C_GREY" "$f" "$NORM"
+    fi
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ((num++)) || true
+        if [[ $MAX_LINES -gt 0 && $shown -ge $MAX_LINES ]]; then
+            printf '\n%s… truncated at %s lines (use -n 0 or omit -n for full file)%s\n' \
+                "$C_GREY" "$MAX_LINES" "$NORM"
+            break
+        fi
+        emit_line "$num" "$line"
+        ((shown++)) || true
+    done <"$f"
+
+    printf '\n'
+    footer
+}
+
+cmd_head() {
+    local path=$1 n=${2:-20}
+    MAX_LINES=$n
+    SHOW_NUMBERS=1
+    CUSTOM_TITLE="${CUSTOM_TITLE:-head · $(basename "$path") · $n}"
+    cmd_read_file "$path"
+}
+
+cmd_tail() {
+    local path=$1 n=${2:-20}
+    local f
+    f=$(resolve_path "$path") || reada_die "File not found: $path"
+    header "${CUSTOM_TITLE:-tail · $(basename "$f") · $n}"
+    if [[ $RAW -eq 0 ]]; then
+        printf '  %s%s%s\n\n' "$C_GREY" "$f" "$NORM"
+    fi
+    local total start num
+    total=$(wc -l <"$f" | tr -d ' ')
+    start=$((total - n + 1))
+    (( start < 1 )) && start=1
+    num=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ((num++)) || true
+        (( num < start )) && continue
+        emit_line "$num" "$line"
+    done <"$f"
+    printf '\n'
+    footer
+}
+
+cmd_grep() {
+    local path=$1
+    local pattern=$2
+    local f line num=0 hits=0
+    f=$(resolve_path "$path") || reada_die "File not found: $path"
+    [[ -n "$pattern" ]] || reada_die "grep requires a pattern."
+    header "${CUSTOM_TITLE:-grep · $(basename "$f")}"
+    if [[ $RAW -eq 0 ]]; then
+        printf '  %spattern: %s%s%s\n\n' "$C_GREY" "$C_MATCH" "$pattern" "$NORM"
+    fi
+    SHOW_NUMBERS=1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ((num++)) || true
+        if printf '%s' "$line" | grep -Eq -- "$pattern" 2>/dev/null; then
+            emit_line "$num" "$line" "$pattern"
+            ((hits++)) || true
+        fi
+    done <"$f"
+    printf '\n'
+    run_texta left 2 "${C_GREY}matches: ${C_VAL}${hits}${NORM}"
+    footer
+}
+
+cmd_lines() {
+    local path=$1 start=$2 end=${3:-$2}
+    local f line num=0
+    f=$(resolve_path "$path") || reada_die "File not found: $path"
+    [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]] || reada_die "lines requires numeric start/end."
+    (( start < 1 )) && start=1
+    (( end < start )) && end=$start
+    header "${CUSTOM_TITLE:-lines ${start}-${end} · $(basename "$f")}"
+    SHOW_NUMBERS=1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ((num++)) || true
+        (( num < start )) && continue
+        (( num > end )) && break
+        emit_line "$num" "$line"
+    done <"$f"
+    printf '\n'
+    footer
+}
+
+# ---------------------------------------------------------------------------
+# Literature search (any file, field-based or full-line)
+# ---------------------------------------------------------------------------
+cmd_literature() {
+    local path=$1
+    local field=${2:-0}
+    local value=${3:-}
+    local f
+    f=$(resolve_path "$path") || reada_die "File not found: $path"
+
+    header "${CUSTOM_TITLE:-literature · $(basename "$f")}"
+    if [[ -z "$value" ]]; then
+        SHOW_NUMBERS=1
+        cmd_read_file "$f"
+        return
+    fi
+
+    run_texta left 2 "${C_GREY}search field ${field}: ${C_MATCH}${value}${NORM}"
+    printf '\n'
+    if [[ "$field" =~ ^[0-9]+$ ]] && (( field > 0 )); then
+        awk -v fn="$field" -v s="$value" '
+            BEGIN { hits=0 }
+            $fn == s {
+                printf "L.%d: %s\n\n", NR, $0
+                hits++
+            }
+            END {
+                printf "\nmatches: %d  (file has %d lines)\n", hits, NR
+            }
+        ' "$f"
+    else
+        awk -v s="$value" '
+            BEGIN { hits=0 }
+            index($0, s) {
+                printf "L.%d: %s\n\n", NR, $0
+                hits++
+            }
+            END { printf "\nmatches: %d  (file has %d lines)\n", hits, NR }
+        ' "$f"
+    fi
+    footer
+}
+
+# ---------------------------------------------------------------------------
+# Option parsing for general file modes
+# ---------------------------------------------------------------------------
+parse_file_options() {
+    local -a kept=()
+    local a
+    RAW=0
+    SHOW_NUMBERS=0
+    WRAP=0
+    MAX_LINES=0
+    CUSTOM_TITLE=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -r|--raw) RAW=1; shift ;;
+            -N|--numbers) SHOW_NUMBERS=1; shift ;;
+            -w|--wrap) WRAP=1; shift ;;
+            -n)
+                MAX_LINES=${2:-0}
+                shift 2
+                ;;
+            -n*)
+                MAX_LINES=${1#-n}
+                shift
+                ;;
+            --title)
+                CUSTOM_TITLE=${2:-}
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                reada_quit 0
+                return 0
+                ;;
+            --)
+                shift
+                kept+=("$@")
+                break
+                ;;
+            -*)
+                reada_die "Unknown option: $1"
+                return 1
+                ;;
+            *)
+                kept+=("$1")
+                shift
+                ;;
+        esac
+    done
+    FILE_ARGS=("${kept[@]+"${kept[@]}"}")
+}
+
+# ---------------------------------------------------------------------------
+# Main dispatch
+# ---------------------------------------------------------------------------
+reada_main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        reada_quit 1
+        return 1
+    fi
+
+    case "$1" in
+        -h|--help)
+            usage
+            reada_quit 0
+            return 0
+            ;;
+        -v|--version)
+            printf 'reada version %s\n' "$VERSION"
+            [[ -n "$TEXTA" ]] && printf '  texta: %s\n' "$TEXTA"
+            [[ -n "$STYLA" ]] && printf '  styla: %s\n' "$STYLA"
+            reada_quit 0
+            return 0
+            ;;
+        literature)
+            shift
+            [[ -n "${1:-}" ]] || reada_die "literature requires a file path."
+            cmd_literature "${1:-}" "${2:-0}" "${3:-}"
+            reada_quit $?
+            return $?
+            ;;
+        file|read|cat|show)
+            shift
+            parse_file_options "$@"
+            set -- "${FILE_ARGS[@]+"${FILE_ARGS[@]}"}"
+            [[ -n "${1:-}" ]] || reada_die "file mode requires a path."
+            cmd_read_file "$1"
+            reada_quit $?
+            return $?
+            ;;
+        head)
+            shift
+            parse_file_options "$@"
+            set -- "${FILE_ARGS[@]+"${FILE_ARGS[@]}"}"
+            cmd_head "${1:-}" "${2:-20}"
+            reada_quit $?
+            return $?
+            ;;
+        tail)
+            shift
+            parse_file_options "$@"
+            set -- "${FILE_ARGS[@]+"${FILE_ARGS[@]}"}"
+            cmd_tail "${1:-}" "${2:-20}"
+            reada_quit $?
+            return $?
+            ;;
+        grep|search)
+            shift
+            parse_file_options "$@"
+            set -- "${FILE_ARGS[@]+"${FILE_ARGS[@]}"}"
+            cmd_grep "${1:-}" "${2:-}"
+            reada_quit $?
+            return $?
+            ;;
+        lines|range)
+            shift
+            parse_file_options "$@"
+            set -- "${FILE_ARGS[@]+"${FILE_ARGS[@]}"}"
+            cmd_lines "${1:-}" "${2:-1}" "${3:-}"
+            reada_quit $?
+            return $?
+            ;;
+        info|stat)
+            shift
+            parse_file_options "$@"
+            set -- "${FILE_ARGS[@]+"${FILE_ARGS[@]}"}"
+            cmd_info "${1:-}"
+            reada_quit $?
+            return $?
+            ;;
+        *)
+            if [[ -f "$1" || -f "./$1" ]]; then
+                parse_file_options "$@"
+                set -- "${FILE_ARGS[@]+"${FILE_ARGS[@]}"}"
+                cmd_read_file "$1"
+                reada_quit $?
+                return $?
+            fi
+            reada_die "Unknown command or file: $1  (try: reada --help)"
+            return 1
+            ;;
+    esac
+}
+
+reada_main "$@"

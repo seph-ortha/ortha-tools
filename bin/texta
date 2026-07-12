@@ -1,0 +1,645 @@
+#!/usr/bin/env bash
+#            __            __
+#           / /____  _  __/ /_____ _
+#          / __/ _ \| |/_/ __/ __ `/
+#         / /_/  __/>  </ /_/ /_/ /
+#         \__/\___/_/|_|\__/\__,_/
+#
+# Title:            texta
+# Author:           Seph Ortha
+# Date Created:     11 October 2022
+# Last Modified:    2026-07-11 — bulletproof rewrite
+#
+# Description
+#   Writes text (plain, colored, or with unicode characters)
+#   to the terminal or in scripts with options for justification
+#   and padding.
+#
+# Version: 2.0.0
+#
+set -u
+
+VERSION="2.0.0"
+
+# ---------------------------------------------------------------------------
+# Locale (UTF-8 when available; never spam warnings unless -debug)
+# ---------------------------------------------------------------------------
+_texta_init_locale() {
+    # Prefer a UTF-8 locale without scanning every locale (locale -a can be slow).
+    if [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]]; then
+        : # keep existing LC_* 
+    elif [[ -n "${LANG:-}" && "${LANG}" == *.UTF-8 ]]; then
+        export LC_ALL="${LANG}"
+    else
+        export LC_ALL=en_US.UTF-8
+        export LANG=en_US.UTF-8
+    fi
+}
+_texta_init_locale
+
+# macOS-safe tr (avoids "Illegal byte sequence" on Unicode)
+tr_c() { LC_ALL=C tr "$@"; }
+
+# ---------------------------------------------------------------------------
+# Globals
+# ---------------------------------------------------------------------------
+color_norm=$'\033[0m'
+screen_width=80
+newline_count=1
+inline_flag=false
+debug_flag=false
+mode=""
+
+_texta_init_width() {
+    local w
+    w=${COLUMNS:-}
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        # Avoid hanging tput when stdout is not a tty
+        if [[ -t 1 ]]; then
+            w=$(tput cols 2>/dev/null || true)
+        fi
+    fi
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        w=80
+    fi
+    screen_width=$w
+}
+_texta_init_width
+
+has_figlet=false
+command -v figlet >/dev/null 2>&1 && has_figlet=true
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+debug() {
+    if $debug_flag; then
+        printf 'DEBUG: %s\n' "$*" >&2
+    fi
+}
+
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+# Strip CSI / OSC ANSI sequences for width measurement
+strip_ansi() {
+    local input=$1
+    # CSI ... letter ; OSC ] ... BEL/ST
+    printf '%s' "$input" | sed -E $'s/\x1B\\[[0-9;?]*[a-zA-Z]//g; s/\x1B\\][^\a\x1B]*(\a|\x1B\\\\)//g; s/\x1B[()][AB012]//g'
+}
+
+# Visible column width (Unicode-aware, no external interpreter required)
+display_width() {
+    local input=$1
+    local clean trimmed width
+
+    clean=$(strip_ansi "$input")
+    trimmed=$(printf '%s' "$clean" | sed 's/[[:space:]]*$//')
+
+    # Character count (UTF-8 locale → code points; good enough for Latin/emoji-light UI)
+    width=$(printf '%s' "$trimmed" | wc -m 2>/dev/null | tr_c -d '[:space:]')
+    if [[ -z "$width" || ! "$width" =~ ^[0-9]+$ ]]; then
+        width=$(printf '%s' "$trimmed" | wc -c 2>/dev/null | tr_c -d '[:space:]')
+    fi
+    if [[ -z "$width" || ! "$width" =~ ^[0-9]+$ ]]; then
+        width=0
+    fi
+    debug "display_width='$trimmed' → $width"
+    printf '%s' "$width"
+}
+
+is_nonneg_int() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+# Read string or file into stdout.
+# Only treat as a file when the arg looks like a path (contains / or ./ ../)
+# so bare words like "track01.mp3" in the CWD are printed as text, not slurped.
+read_text_source() {
+    local src=$1
+    if [[ "$src" == */* || "$src" == ./* || "$src" == ../* ]] && [[ -f "$src" ]]; then
+        if [[ ! -r "$src" ]]; then
+            die "Cannot read file '$src'."
+        fi
+        cat -- "$src"
+    else
+        printf '%s' "$src"
+    fi
+}
+
+# Emit trailing newlines according to flags
+emit_newlines() {
+    if $inline_flag; then
+        return 0
+    fi
+    local i
+    for ((i = 0; i < newline_count; i++)); do
+        printf '\n'
+    done
+}
+
+usage() {
+    cat <<'EOF'
+     __            __
+    / /____  _  __/ /_____ _
+   / __/ _ \| |/_/ __/ __ `/
+  / /_/  __/>  </ /_/ /_/ /
+  \__/\___/_/|_|\__/\__,_/
+
+Title:            texta
+Author:           Seph Ortha
+Version:          2.0.0
+
+Description
+  Writes text (plain, colored, or with unicode characters)
+  to the terminal or in scripts with options for justification
+  and padding.
+
+Usage:
+  texta <mode> [args...] [options...]
+
+Modes (current API):
+  left   <padding> <string_or_file>
+  right  <padding> <string_or_file>
+  center <width>|full <string_or_file>
+  repeat <count>|full <char_or_string> [color]
+  edges  <left_string> <right_string> <middle_string_or_file>
+  title  <figlet_font> <string_or_file> <-left|-right|-centre> <padding|full> [color]
+
+Legacy API (still supported — used by musicWizard / albumDir / styla):
+  center <string_or_file> <width>
+  left   <string_or_file> <padding>
+  right  <string_or_file> <padding>
+  repeat <char_or_string> <count_or_full> [color]
+
+Options:
+  -n, -nn, ...   Extra newlines after output (each -n adds one; default is 1)
+  -inline        No trailing newline
+  -debug         Debug info on stderr
+  -h, --help     This help
+  -v, --version  Version
+
+Notes:
+  - title mode requires figlet
+  - Color may be raw ANSI (e.g. $'\033[31m') or tput-style (setaf 1, bold)
+  - Strings that do not fit are clamped (padding floored at 0); use -debug to see warnings
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Argument / option parsing
+# ---------------------------------------------------------------------------
+parse_global_options() {
+    local -a raw=("$@")
+    local -a kept=()
+    local a
+    newline_count=1
+    inline_flag=false
+    debug_flag=false
+
+    for a in "${raw[@]}"; do
+        case "$a" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -v|--version)
+                printf 'texta version %s\n' "$VERSION"
+                exit 0
+                ;;
+            -inline)
+                inline_flag=true
+                newline_count=0
+                ;;
+            -debug)
+                debug_flag=true
+                ;;
+            -n)
+                newline_count=$((newline_count + 1))
+                ;;
+            -n*)
+                # -nn, -nnn … or -n2 style: count n's after dash
+                local ns=${a#-}
+                if [[ "$ns" =~ ^n+$ ]]; then
+                    newline_count=$((newline_count + ${#ns}))
+                elif [[ "$ns" =~ ^n([0-9]+)$ ]]; then
+                    newline_count=$((newline_count + ${BASH_REMATCH[1]}))
+                else
+                    kept+=("$a")
+                fi
+                ;;
+            *)
+                kept+=("$a")
+                ;;
+        esac
+    done
+    PARSED_ARGS=("${kept[@]}")
+}
+
+# Detect legacy center/left/right/repeat argument order
+# Sets RESOLVED_A RESOLVED_B (and optionally RESOLVED_C for repeat color)
+resolve_pair_legacy() {
+    local mode=$1 a=${2:-} b=${3:-} c=${4:-}
+    RESOLVED_A=$a
+    RESOLVED_B=$b
+    RESOLVED_C=$c
+
+    case "$mode" in
+        center)
+            # new: width text | legacy: text width
+            if [[ "$a" == "full" ]] || is_nonneg_int "$a"; then
+                RESOLVED_A=$a
+                RESOLVED_B=$b
+            elif [[ "$b" == "full" ]] || is_nonneg_int "$b"; then
+                debug "legacy center order detected (text, width)"
+                RESOLVED_A=$b
+                RESOLVED_B=$a
+            fi
+            ;;
+        left|right)
+            # new: padding text | legacy: text padding
+            if is_nonneg_int "$a"; then
+                RESOLVED_A=$a
+                RESOLVED_B=$b
+            elif is_nonneg_int "$b"; then
+                debug "legacy $mode order detected (text, padding)"
+                RESOLVED_A=$b
+                RESOLVED_B=$a
+            fi
+            ;;
+        repeat)
+            # new: count|full char [color]
+            # legacy: char count|full [color]   (albumDir: texta repeat "—" "$twidth" color)
+            if [[ "$a" == "full" ]] || is_nonneg_int "$a"; then
+                RESOLVED_A=$a
+                RESOLVED_B=$b
+                RESOLVED_C=$c
+            elif [[ "$b" == "full" ]] || is_nonneg_int "$b"; then
+                debug "legacy repeat order detected (char, count)"
+                RESOLVED_A=$b
+                RESOLVED_B=$a
+                RESOLVED_C=$c
+            fi
+            ;;
+    esac
+}
+
+resolve_color_arg() {
+    local color_arg=${1:-}
+    COLOR_OUT=""
+    [[ -z "$color_arg" ]] && return 0
+    # tput-style: "setaf 1", "bold", "smul", "sgr0"
+    if [[ "$color_arg" =~ ^(setaf\ [0-9]+|bold|smul|sgr0|setab\ [0-9]+)$ ]]; then
+        # shellcheck disable=SC2086
+        COLOR_OUT=$(tput $color_arg 2>/dev/null || true)
+        if [[ -z "$COLOR_OUT" ]]; then
+            COLOR_OUT=$color_arg
+        fi
+    else
+        COLOR_OUT=$color_arg
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Modes
+# ---------------------------------------------------------------------------
+mode_left_right() {
+    local which=$1
+    local padding=$2
+    local src=$3
+    local lines line string_length total_padding
+
+    if ! is_nonneg_int "$padding"; then
+        die "Padding must be a non-negative integer."
+    fi
+    # src may be empty string (prints pad only / blank line)
+
+    _texta_init_width
+    lines=$(read_text_source "$src")
+    # Empty input: only newlines
+    if [[ -z "$lines" ]]; then
+        debug "empty input"
+        emit_newlines
+        return 0
+    fi
+
+    local first=true
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        string_length=$(display_width "$line")
+        if [[ "$which" == "right" ]]; then
+            total_padding=$((screen_width - string_length - padding))
+            if (( total_padding < 0 )); then
+                debug "string longer than width; clamping padding to 0"
+                total_padding=0
+            fi
+        else
+            total_padding=$padding
+        fi
+        debug "$which pad=$total_padding len=$string_length width=$screen_width"
+        if $first; then
+            first=false
+        else
+            printf '\n'
+        fi
+        if [[ "$which" == "left" ]]; then
+            printf '%*s%s' "$total_padding" '' "$line"
+        else
+            printf '%*s%s' "$total_padding" '' "$line"
+        fi
+    done <<< "$lines"
+    emit_newlines
+}
+
+mode_center() {
+    local width=$1
+    local src=$2
+    local lines line string_length total_padding left_padding right_padding
+
+    [[ -n "$width" ]] || die "center requires width and string_or_file."
+    # src may be empty
+    if [[ "$width" == "full" ]]; then
+        _texta_init_width
+        width=$screen_width
+    fi
+    if ! is_nonneg_int "$width" || (( width == 0 )); then
+        die "center width must be a positive integer or 'full'."
+    fi
+
+    lines=$(read_text_source "$src")
+    if [[ -z "$lines" ]]; then
+        emit_newlines
+        return 0
+    fi
+
+    local first=true
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        string_length=$(display_width "$line")
+        total_padding=$((width - string_length))
+        if (( total_padding < 0 )); then
+            debug "center: string longer than width; no pad"
+            total_padding=0
+        fi
+        left_padding=$((total_padding / 2))
+        right_padding=$((total_padding - left_padding))
+        debug "center w=$width len=$string_length L=$left_padding R=$right_padding"
+        if $first; then
+            first=false
+        else
+            printf '\n'
+        fi
+        printf '%*s%s%*s' "$left_padding" '' "$line" "$right_padding" ''
+    done <<< "$lines"
+    emit_newlines
+}
+
+mode_repeat() {
+    local count_or_full=$1
+    local char=$2
+    local color_arg=${3:-}
+    local char_width repeat_count line i COLOR_OUT
+
+    [[ -n "$count_or_full" && -n "$char" ]] || die "repeat requires count/full and char_or_string."
+
+    _texta_init_width
+    if [[ "$count_or_full" == "full" ]]; then
+        char_width=$(display_width "$char")
+        (( char_width <= 0 )) && char_width=1
+        repeat_count=$((screen_width / char_width))
+        (( repeat_count <= 0 )) && repeat_count=1
+    else
+        is_nonneg_int "$count_or_full" || die "Count must be a non-negative integer or 'full'."
+        repeat_count=$count_or_full
+        char_width=$(display_width "$char")
+    fi
+
+    resolve_color_arg "$color_arg"
+    line=""
+    for ((i = 0; i < repeat_count; i++)); do
+        line+="$char"
+    done
+    if [[ -n "$COLOR_OUT" ]]; then
+        printf '%s%s%s' "$COLOR_OUT" "$line" "$color_norm"
+    else
+        printf '%s' "$line"
+    fi
+    emit_newlines
+}
+
+mode_edges() {
+    local left_string=$1
+    local right_string=$2
+    local middle_input=$3
+    local middle_lines middle_string
+    local left_width middle_width right_width total_available_space
+    local left_padding right_padding half_middle_width half_remaining_space
+
+    [[ -n "$left_string" && -n "$right_string" && -n "$middle_input" ]] \
+        || die "edges requires left_string, right_string, and middle_input."
+
+    _texta_init_width
+    middle_lines=$(read_text_source "$middle_input")
+    if [[ -z "$middle_lines" ]]; then
+        middle_lines=" "
+    fi
+
+    local first=true
+    while IFS= read -r middle_string || [[ -n "$middle_string" ]]; do
+        left_width=$(display_width "$left_string")
+        middle_width=$(display_width "$middle_string")
+        right_width=$(display_width "$right_string")
+        total_available_space=$((screen_width - left_width - right_width))
+        if (( total_available_space < 0 )); then
+            total_available_space=0
+        fi
+        if (( middle_width > total_available_space )); then
+            debug "edges: middle wider than gap; clamping pads to 0"
+            left_padding=0
+            right_padding=0
+        else
+            half_middle_width=$((middle_width / 2))
+            half_remaining_space=$((total_available_space / 2))
+            left_padding=$((half_remaining_space - half_middle_width))
+            (( left_padding < 0 )) && left_padding=0
+            right_padding=$((total_available_space - left_padding - middle_width))
+            (( right_padding < 0 )) && right_padding=0
+        fi
+        if $first; then
+            first=false
+        else
+            printf '\n'
+        fi
+        printf '%s%*s%s%*s%s' \
+            "$left_string" \
+            "$left_padding" '' \
+            "$middle_string" \
+            "$right_padding" '' \
+            "$right_string"
+    done <<< "$middle_lines"
+    emit_newlines
+}
+
+mode_title() {
+    local font=$1
+    local string_or_file=$2
+    local alignment=$3
+    local padding_or_width=$4
+    local color_arg=${5:-}
+    local text COLOR_OUT figlet_output
+    local max_width=0 index=0
+    local -a lines_array=()
+    local line trimmed_line line_width trailing_spaces leading_spaces formatted_line
+    local left_padding=0 right_padding=0
+    local i first
+
+    $has_figlet || die "title mode requires figlet (not installed)."
+    [[ -n "$font" && -n "$string_or_file" && -n "$alignment" && -n "$padding_or_width" ]] \
+        || die "title requires font, string/file, alignment, and padding/width."
+
+    if ! figlet -f "$font" -I 1 >/dev/null 2>&1; then
+        die "Font '$font' not found. List fonts with: figlet -I2"
+    fi
+
+    _texta_init_width
+    text=$(read_text_source "$string_or_file")
+    text=$(printf '%s' "$text" | sed 's/[[:space:]]*$//')
+
+    resolve_color_arg "$color_arg"
+
+    case "$alignment" in
+        -left)
+            is_nonneg_int "$padding_or_width" || die "-left requires a padding number."
+            left_padding=$padding_or_width
+            ;;
+        -right)
+            is_nonneg_int "$padding_or_width" || die "-right requires a padding number."
+            right_padding=$padding_or_width
+            ;;
+        -centre|-center)
+            if [[ "$padding_or_width" == "full" ]]; then
+                :
+            elif is_nonneg_int "$padding_or_width"; then
+                # reserved for future fixed box width; still center in terminal
+                :
+            else
+                die "-centre requires a width number or 'full'."
+            fi
+            ;;
+        *)
+            die "Invalid alignment. Use -left, -right, or -centre."
+            ;;
+    esac
+
+    # Capture figlet; preserve backslashes / trailing spaces per line until we trim for measure
+    figlet_output=$(figlet -f "$font" -l -- "$text" 2>/dev/null || figlet -f "$font" -l "$text")
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        trimmed_line=$(printf '%s' "$line" | sed 's/[[:space:]]*$//')
+        line_width=$(display_width "$trimmed_line")
+        (( line_width > max_width )) && max_width=$line_width
+        lines_array[index]=$trimmed_line
+        ((index++)) || true
+    done <<< "$figlet_output"
+
+    (( max_width < 0 )) && max_width=0
+    debug "title max_width=$max_width lines=${#lines_array[@]}"
+
+    first=true
+    for ((i = 0; i < ${#lines_array[@]}; i++)); do
+        line=${lines_array[i]}
+        line_width=$(display_width "$line")
+        trailing_spaces=$((max_width - line_width))
+        (( trailing_spaces < 0 )) && trailing_spaces=0
+        formatted_line=$(printf '%s%*s' "$line" "$trailing_spaces" '')
+
+        case "$alignment" in
+            -right)
+                leading_spaces=$((screen_width - max_width - right_padding))
+                (( leading_spaces < 0 )) && leading_spaces=0
+                formatted_line=$(printf '%*s%s' "$leading_spaces" '' "$formatted_line")
+                ;;
+            -left)
+                formatted_line=$(printf '%*s%s' "$left_padding" '' "$formatted_line")
+                ;;
+            -centre|-center)
+                leading_spaces=$(( (screen_width / 2) - (max_width / 2) ))
+                (( leading_spaces < 0 )) && leading_spaces=0
+                formatted_line=$(printf '%*s%s' "$leading_spaces" '' "$formatted_line")
+                ;;
+        esac
+
+        if [[ -n "$COLOR_OUT" ]]; then
+            formatted_line="${COLOR_OUT}${formatted_line}${color_norm}"
+        fi
+
+        if $first; then
+            first=false
+            printf '%s' "$formatted_line"
+        else
+            printf '\n%s' "$formatted_line"
+        fi
+    done
+    emit_newlines
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 1
+    fi
+
+    case "${1:-}" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -v|--version)
+            printf 'texta version %s\n' "$VERSION"
+            exit 0
+            ;;
+    esac
+
+    mode=$1
+    shift || true
+
+    parse_global_options "$@"
+    set -- "${PARSED_ARGS[@]+"${PARSED_ARGS[@]}"}"
+
+    debug "mode=$mode screen_width=$screen_width newline_count=$newline_count inline=$inline_flag"
+    debug "args: $*"
+
+    case "$mode" in
+        left|right)
+            resolve_pair_legacy "$mode" "${1:-}" "${2:-}"
+            mode_left_right "$mode" "$RESOLVED_A" "$RESOLVED_B"
+            ;;
+        center)
+            resolve_pair_legacy center "${1:-}" "${2:-}"
+            mode_center "$RESOLVED_A" "$RESOLVED_B"
+            ;;
+        repeat)
+            resolve_pair_legacy repeat "${1:-}" "${2:-}" "${3:-}"
+            mode_repeat "$RESOLVED_A" "$RESOLVED_B" "${RESOLVED_C:-}"
+            ;;
+        edges)
+            mode_edges "${1:-}" "${2:-}" "${3:-}"
+            ;;
+        title)
+            if ! $has_figlet; then
+                die "title mode requires figlet, which is not installed."
+            fi
+            mode_title "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}"
+            ;;
+        *)
+            local valid="left right center repeat edges"
+            $has_figlet && valid+=" title"
+            die "Unsupported mode '$mode'. Valid: $valid"
+            ;;
+    esac
+}
+
+main "$@"

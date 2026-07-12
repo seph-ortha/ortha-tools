@@ -1,0 +1,1743 @@
+#!/usr/bin/env bash
+#                             __
+#      ____  __  ______ ___  / /_  ____ _
+#     / __ \/ / / / __ `__ \/ __ \/ __ `/
+#    / / / / /_/ / / / / / / /_/ / /_/ /
+#   /_/ /_/\__,_/_/ /_/ /_/_.___/\__,_/
+#
+# Title:            numba
+# Author:           Seph Ortha
+# Date Created:     1st–5th December 2023
+# Last Modified:    2026-07-11 — v2.4 rewrite: --cipher file → word→root map
+#
+# Description
+#   Number / letter ciphers and digital roots for words and phrases.
+#   Classic four (default):
+#     ordinal · reduction · reverse · reverse_reduction
+#   Extended (numba --all / full):
+#     sumerian · reverse_sumerian · jewish · standard · chaldean
+#     satanic · primes · trigonal · squares
+#   Plus pure numeric digital-root of any integer string.
+#   Rewrite mode: replace every word in a text file with its cipher value
+#   (default digital root), keeping whitespace & punctuation intact.
+#
+# Methodology (public standards)
+#   • Letters only (a–z); case-insensitive; punctuation/spaces ignored
+#   • Value of a phrase = sum of letter values (additive gematria)
+#   • Digital root = repeated digit sum → 1–9 (or 0)
+#   Maps match common English calculators (Gematrinator / Omni / Gematrix style)
+#
+# Presentation
+#   Full texta suite: left · right · center · edges · repeat · title
+#   Full styla suite: title program/main/h1–h5/line · border full/inner · space
+#
+# Version: 2.2.0
+#
+# Usage:
+#   numba                          # interactive
+#   numba <word_or_phrase>         # classic four ciphers
+#   numba --all <phrase>           # full cipher suite
+#   numba word <text> [cipher]
+#   numba file <path> [cipher]
+#   numba alphabets                # show cipher tables
+#   numba root <number>            # digital root of a number
+#   numba --cipher <name> <file>   # rewrite file: words → digital roots
+#   numba rewrite --cipher <name> <file>
+#   numba digital_root english [ordinal|…] "text"
+#   numba -h | --help | -v | --version
+#
+# Options:
+#   -a, --all          show full cipher suite (default is classic four)
+#   -c, --cipher SPEC  rewrite mode cipher(s): ordinal | classic | full | a,b,c
+#   --value root|total|both   rewrite output (default: root)
+#   -r, --raw          plain output (no colour / framing)
+#   -q, --quiet        numbers only (for scripting; one cipher required)
+#
+# Legacy: numba.legacy
+#
+set -u
+
+VERSION="2.4.0"
+
+# ---------------------------------------------------------------------------
+# Bootstrap
+# ---------------------------------------------------------------------------
+_NUMBA_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+_numba_find() {
+    local n=$1
+    command -v "$n" >/dev/null 2>&1 && { command -v "$n"; return 0; }
+    [[ -x "$_NUMBA_HERE/$n" ]] && { printf '%s' "$_NUMBA_HERE/$n"; return 0; }
+    return 1
+}
+
+TEXTA=$(_numba_find texta) || TEXTA=""
+STYLA=$(_numba_find styla) || STYLA=""
+
+_numba_width() {
+    local w=${COLUMNS:-}
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        [[ -t 1 ]] && w=$(tput cols 2>/dev/null || true)
+    fi
+    [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]] && w=80
+    printf '%s' "$w"
+}
+TWIDTH=$(_numba_width)
+
+# ---------------------------------------------------------------------------
+# Colour system (256-colour ANSI; attributes layered)
+#
+# numba is a visual tool. Default: colour ON when stdout is a TTY.
+#   NUMBA_FORCE_COLOR=1   always colour (even piped / NO_COLOR)
+#   NUMBA_FORCE_COLOR=0   never colour
+#   numba -r / -q         plain output (no framing / colour)
+#
+# Note: many IDEs export NO_COLOR=1 and FORCE_COLOR=0 into the integrated
+# terminal. Those flags are intended for libraries/logs — they used to wipe
+# numba’s palette while styla still painted its default blue, so you only
+# saw blue. We therefore do NOT let FORCE_COLOR=0 / NO_COLOR kill colour on
+# an interactive TTY. Use NUMBA_FORCE_COLOR=0 or -r for plain output.
+# ---------------------------------------------------------------------------
+_numba_color_on() {
+    # Explicit numba override always wins
+    case "${NUMBA_FORCE_COLOR:-}" in
+        1|true|yes|on|YES|TRUE|ON) return 0 ;;
+        0|false|no|off|FALSE|NO|OFF) return 1 ;;
+    esac
+    # Interactive terminal → colour (ignore ambient NO_COLOR / FORCE_COLOR=0)
+    if [[ -t 1 ]]; then
+        return 0
+    fi
+    # Non-TTY (pipes, capture): colour only if explicitly requested
+    case "${FORCE_COLOR:-}" in
+        1|2|3|true|yes|on) return 0 ;;
+    esac
+    case "${CLICOLOR_FORCE:-}" in
+        1|true|yes|on) return 0 ;;
+    esac
+    return 1
+}
+
+# Decide ONCE on a real stdout (not inside $() — command substitution is a
+# pipe, so [[ -t 1 ]] is false there; that was why only NUMBA_FORCE_COLOR
+# produced a multi-colour palette).
+_numba_color_on && _NUMBA_COLOR=1 || _NUMBA_COLOR=0
+
+# Emitters only consult the cached flag — safe to call from $(...).
+_numba_csi() {
+    [[ ${_NUMBA_COLOR:-0} -eq 1 ]] || return 0
+    printf '%s' "$1"
+}
+
+# 256-colour FG: \033[38;5;Nm
+_numba_fg() {
+    [[ ${_NUMBA_COLOR:-0} -eq 1 ]] || return 0
+    printf '\033[38;5;%sm' "$1"
+}
+
+# Bright basic FG (91–97) — maximum terminal compatibility
+_numba_br() {
+    [[ ${_NUMBA_COLOR:-0} -eq 1 ]] || return 0
+    printf '\033[%sm' "$1"
+}
+
+if [[ $_NUMBA_COLOR -eq 1 ]]; then
+    NORM=$'\033[0m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    UNDER=$'\033[4m'
+else
+    NORM=""; BOLD=""; DIM=""; UNDER=""
+fi
+
+# ── Brand (warm / magenta, NOT blue) ──────────────────────────────────────
+C_TITLE=$(_numba_fg 213)         # hot pink — program figlet
+C_TITLE2=$(_numba_fg 219)        # soft pink secondary
+C_ACCENT=$(_numba_fg 208)        # orange accent chrome
+C_HI_B=$(_numba_fg 214)          # amber borders
+C_EDGE=$(_numba_fg 208)          # orange panel rails
+C_EDGE2=$(_numba_fg 214)         # amber alt rails
+C_DIM=$(_numba_fg 240)
+C_MUTE=$(_numba_fg 247)
+C_GREY=$(_numba_fg 252)
+C_TEXT=$(_numba_fg 255)          # bright white body
+
+# ── Semantic highlights (high-contrast rainbow) ───────────────────────────
+C_HI_Y=$(_numba_fg 226)          # pure yellow — input / words
+C_HI_G=$(_numba_fg 46)           # pure green — digital root
+C_NUM=$(_numba_fg 46)            # pure green — values
+C_NUM2=$(_numba_fg 118)          # yellow-green alt values
+C_LETTERS=$(_numba_fg 228)       # light yellow — letters
+C_LETTER2=$(_numba_fg 220)       # gold alt letters
+C_CIPHER=$(_numba_fg 213)        # pink default cipher
+C_RESULT=$(_numba_fg 201)        # magenta — sums / totals
+C_WARN=$(_numba_fg 196)          # red
+C_PROMPT=$(_numba_fg 219)        # pink prompt
+C_OK=$(_numba_fg 46)             # green
+C_KEY=$(_numba_fg 250)           # light grey keys
+C_TAG_L=$(_numba_fg 226)         # yellow “letter”
+C_TAG_N=$(_numba_fg 46)          # green “number”
+C_TAG_R=$(_numba_fg 201)         # magenta “root”
+
+# ── Per-cipher rainbow (each clearly different hue) ───────────────────────
+C_C1=$(_numba_fg 46)     # green      — ordinal
+C_C2=$(_numba_fg 226)    # yellow     — reduction
+C_C3=$(_numba_fg 201)    # magenta    — reverse
+C_C4=$(_numba_fg 208)    # orange     — reverse_reduction
+C_C5=$(_numba_fg 214)    # amber      — sumerian
+C_C6=$(_numba_fg 202)    # red-orange — reverse_sumerian
+C_C7=$(_numba_fg 129)    # purple     — jewish
+C_C8=$(_numba_fg 118)    # chartreuse — standard
+C_C9=$(_numba_fg 51)     # cyan       — chaldean (only cool accent)
+C_C10=$(_numba_fg 196)   # red        — satanic
+C_C11=$(_numba_fg 39)    # blue       — primes (one blue is fine)
+C_C12=$(_numba_fg 220)   # gold       — trigonal
+C_C13=$(_numba_fg 213)   # pink       — squares
+
+# Bold compounds
+C_TITLE_B="${BOLD}${C_TITLE}"
+C_ACCENT_B="${BOLD}${C_ACCENT}"
+C_HI_Y_B="${BOLD}${C_HI_Y}"
+C_HI_B_B="${BOLD}${C_HI_B}"
+C_RESULT_HI="${BOLD}${C_RESULT}"
+C_ROOT_HI="${BOLD}${C_HI_G}"
+C_NUM_B="${BOLD}${C_NUM}"
+C_LETTER_B="${BOLD}${C_LETTERS}"
+
+# Keep styla in lockstep with numba colour (prevents blue-only styla titles
+# when numba’s own palette was disabled by ambient NO_COLOR / FORCE_COLOR=0).
+if [[ $_NUMBA_COLOR -eq 1 ]]; then
+    export STYLA_FORCE_COLOR=1
+else
+    # Prevent styla from painting default cyan/blue while numba is plain
+    export STYLA_FORCE_COLOR=0
+fi
+
+RAW=0
+QUIET=0
+SHOW_ALL=0
+REWRITE=0
+REWRITE_VALUE=root          # root | total | both
+REWRITE_SEP="·"             # join multi-cipher values
+declare -a REWRITE_CIPHERS=()
+
+# Accent colour for a cipher kind (rainbow — each hue distinct)
+cipher_color() {
+    local kind
+    kind=$(normalise_cipher "${1:-ordinal}" 2>/dev/null || printf '%s' "$1")
+    case "$kind" in
+        ordinal)            printf '%s' "$C_C1"  ;; # green
+        reduction)          printf '%s' "$C_C2"  ;; # yellow
+        reverse)            printf '%s' "$C_C3"  ;; # magenta
+        reverse_reduction)  printf '%s' "$C_C4"  ;; # orange
+        sumerian)           printf '%s' "$C_C5"  ;; # amber
+        reverse_sumerian)   printf '%s' "$C_C6"  ;; # red-orange
+        jewish)             printf '%s' "$C_C7"  ;; # purple
+        standard)           printf '%s' "$C_C8"  ;; # chartreuse
+        chaldean)           printf '%s' "$C_C9"  ;; # cyan
+        satanic)            printf '%s' "$C_C10" ;; # red
+        primes)             printf '%s' "$C_C11" ;; # blue
+        trigonal)           printf '%s' "$C_C12" ;; # gold
+        squares)            printf '%s' "$C_C13" ;; # pink
+        *)                  printf '%s' "$C_CIPHER" ;;
+    esac
+}
+
+# Multi-colour tagline: letter · number · root
+tagline_coloured() {
+    printf '%sletter%s %s·%s %snumber%s %s·%s %sroot%s' \
+        "$C_TAG_L" "$NORM" "$C_MUTE" "$NORM" \
+        "$C_TAG_N" "$NORM" "$C_MUTE" "$NORM" \
+        "$C_TAG_R" "$NORM"
+}
+
+# Colourise each letter cell — bold yellow / gold (pops on dark & light)
+colorise_letters_row() {
+    local fw=$1
+    shift
+    local letters=$1
+    local j ch out="" col
+    for ((j=0; j<${#letters}; j++)); do
+        ch=${letters:j:1}
+        if (( j % 2 == 0 )); then col="${BOLD}${C_LETTERS}"; else col="${BOLD}${C_LETTER2}"; fi
+        out+=$(printf ' %s%*s%s' "$col" "$fw" "$ch" "$NORM")
+    done
+    printf '%s' "$out"
+}
+
+# Colourise each number cell — bold green / chartreuse
+colorise_numbers_row() {
+    local fw=$1
+    shift
+    local -a nums=("$@")
+    local v out="" col
+    local i=0
+    for v in "${nums[@]}"; do
+        if (( i % 2 == 0 )); then col="${BOLD}${C_NUM}"; else col="${BOLD}${C_NUM2}"; fi
+        out+=$(printf ' %s%*s%s' "$col" "$fw" "$v" "$NORM")
+        ((i++)) || true
+    done
+    printf '%s' "$out"
+}
+
+# ---------------------------------------------------------------------------
+# Cipher sets (public-standard English gematria)
+# ---------------------------------------------------------------------------
+CLASSIC_CIPHERS=(ordinal reduction reverse reverse_reduction)
+EXTENDED_CIPHERS=(
+    sumerian reverse_sumerian
+    jewish standard
+    chaldean satanic
+    primes trigonal squares
+)
+ALL_CIPHERS=("${CLASSIC_CIPHERS[@]}" "${EXTENDED_CIPHERS[@]}")
+
+# ---------------------------------------------------------------------------
+# texta / styla wrappers — full feature surface with plain fallbacks
+# ---------------------------------------------------------------------------
+run_texta() {
+    if [[ -n "$TEXTA" && $RAW -eq 0 ]]; then
+        "$TEXTA" "$@"
+        return $?
+    fi
+    # Plain fallbacks (raw mode or no texta)
+    local mode=${1:-} a=${2:-} b=${3:-} c=${4:-} d=${5:-}
+    case "$mode" in
+        center)
+            # center full|width text  OR  center text width (legacy)
+            if [[ "$a" == "full" || "$a" =~ ^[0-9]+$ ]]; then
+                printf '%s\n' "$b"
+            else
+                printf '%s\n' "$a"
+            fi
+            ;;
+        left)
+            if [[ "$a" =~ ^[0-9]+$ ]]; then
+                printf '%*s%s\n' "$a" "" "$b"
+            else
+                printf '%s\n' "$a"
+            fi
+            ;;
+        right)
+            printf '%s\n' "${b:-$a}"
+            ;;
+        edges)
+            printf '%s %s %s\n' "$a" "$c" "$b"
+            ;;
+        repeat)
+            local n=$a ch=$b i out=""
+            [[ "$n" == "full" ]] && n=$TWIDTH
+            [[ "$n" =~ ^[0-9]+$ ]] || n=1
+            for ((i=0;i<n;i++)); do out+="${ch:--}"; done
+            printf '%s\n' "$out"
+            ;;
+        title)
+            printf '%s\n' "${b:-$a}"
+            ;;
+        *)
+            printf '%s\n' "$*"
+            ;;
+    esac
+}
+
+run_styla() {
+    # Only invoke styla when we are colouring — otherwise its TTY defaults
+    # paint blue titles over an otherwise monochrome numba output.
+    if [[ -n "$STYLA" && $RAW -eq 0 && ${_NUMBA_COLOR:-0} -eq 1 ]]; then
+        STYLA_FORCE_COLOR=1 "$STYLA" "$@" 2>/dev/null
+        return $?
+    fi
+    return 1
+}
+
+# Pretty blank line(s)
+ui_blank() {
+    local n=${1:-1} i
+    for ((i=0;i<n;i++)); do printf '\n'; done
+}
+
+# Full-width border via styla (preferred) or texta repeat
+ui_border_full() {
+    local char=${1:-─} color=${2:-$C_HI_B}
+    if [[ $RAW -eq 1 ]]; then
+        printf '%s\n' "────────────────────────────────────────"
+        return
+    fi
+    if run_styla border full "$char" "$color"; then
+        return
+    fi
+    run_texta repeat full "$char" "$color"
+}
+
+# Centred inner rule
+ui_border_inner() {
+    local len=${1:-44} char=${2:-─} color=${3:-$C_MUTE}
+    if [[ $RAW -eq 1 ]]; then
+        printf '  %s\n' "────────────────────"
+        return
+    fi
+    if run_styla border inner "$len" "$char" "$color"; then
+        return
+    fi
+    local seg
+    seg=$(run_texta repeat "$len" "$char" "$color" -inline 2>/dev/null || true)
+    if [[ -n "$seg" ]]; then
+        run_texta center full "$seg"
+    else
+        run_texta center full "${color}$(printf '%*s' "$len" "" | tr ' ' "${char:0:1}")${NORM}"
+    fi
+}
+
+# Indent body rows with styla space + texta left
+ui_indent() {
+    local pad=${1:-2}
+    shift
+    local text=$*
+    if [[ $RAW -eq 1 ]]; then
+        printf '%*s%s\n' "$pad" "" "$text"
+        return
+    fi
+    # styla space emits inline spaces; pair with texta left for the line
+    if [[ -n "$STYLA" && $RAW -eq 0 ]]; then
+        run_texta left "$pad" "$text"
+    else
+        run_texta left "$pad" "$text"
+    fi
+}
+
+# Framed content row: texta edges (optional accent colour for rails)
+ui_panel_row() {
+    local content=$1
+    local rail=${2:-$C_EDGE}
+    local edge_l="${rail}│${NORM}"
+    local edge_r="${rail}│${NORM}"
+    if [[ $RAW -eq 1 ]]; then
+        printf '  %s\n' "$content"
+        return
+    fi
+    if [[ -n "$TEXTA" ]]; then
+        run_texta edges "$edge_l" "$edge_r" " ${content} "
+    else
+        printf '  %s│%s %s %s│%s\n' "$rail" "$NORM" "$content" "$rail" "$NORM"
+    fi
+}
+
+# Key / value row inside a panel
+ui_kv() {
+    local key=$1 val=$2
+    local kcol=${3:-$C_KEY} vcol=${4:-$C_HI_Y} rail=${5:-$C_EDGE}
+    ui_panel_row "${BOLD}${kcol}${key}${NORM}  ${vcol}${val}${NORM}" "$rail"
+}
+
+# Soft label line (no panel)
+ui_label() {
+    local text=$1
+    # If text already contains colour codes, print as-is; else wrap with optional color
+    if [[ $RAW -eq 1 ]]; then
+        # strip is hard; print raw-ish
+        printf '  %s\n' "$text"
+        return
+    fi
+    run_texta left 2 "$text"
+}
+
+# ---------------------------------------------------------------------------
+# Titles
+# ---------------------------------------------------------------------------
+
+# Large program banner — styla title program + borders + multi-colour tagline
+program_title() {
+    local subtitle=${1:-}
+    if [[ $RAW -eq 1 ]]; then
+        printf '=== NUMBA ===\n'
+        if [[ -n "$subtitle" ]]; then
+            printf '%s\n' "$subtitle"
+        else
+            printf 'letter · number · root\n'
+        fi
+        return
+    fi
+    ui_blank 0
+    ui_border_full "═" "$C_TITLE"          # pink top rule
+    # Hot-pink brand figlet (not blue)
+    if ! run_styla title program "numba" "${C_TITLE_B}"; then
+        if ! run_styla title program "numba" "$C_TITLE"; then
+            if ! run_styla title main "NUMBA" "$C_ACCENT_B"; then
+                if command -v figlet >/dev/null 2>&1 && [[ -n "$TEXTA" ]]; then
+                    run_texta title slant "numba" -centre full "$C_TITLE" 2>/dev/null \
+                        || run_texta center full "${C_TITLE_B}NUMBA${NORM}"
+                else
+                    run_texta center full "${C_TITLE_B}NUMBA${NORM}"
+                fi
+            fi
+        fi
+    fi
+    # Multi-colour tagline: yellow · green · magenta
+    if [[ -n "$subtitle" ]]; then
+        run_texta center full "${C_ACCENT}${subtitle}${NORM}"
+    else
+        run_texta center full "$(tagline_coloured)"
+    fi
+    ui_border_full "═" "$C_ACCENT"         # orange bottom rule
+}
+
+# Section header — styla main / h1–h5
+header() {
+    local t=${1:-NUMBA}
+    local level=${2:-main}
+    local col=${3:-$C_TITLE}
+    if [[ $RAW -eq 1 ]]; then
+        printf '=== %s ===\n' "$t"
+        return
+    fi
+    case "$t" in
+        NUMBA|numba)
+            program_title
+            return
+            ;;
+    esac
+    ui_border_full "─" "$C_HI_B"
+    if ! run_styla title "$level" "$t" "${BOLD}${col}"; then
+        run_styla title line "$t" "$col" \
+            || run_texta center full "${BOLD}${col}${t}${NORM}"
+    fi
+    ui_border_full "─" "$C_EDGE2"
+}
+
+# ---------------------------------------------------------------------------
+# Figlet helpers (styla title levels → texta title → plain)
+# ---------------------------------------------------------------------------
+# Pick a styla level by role / string length so short roots stay bold and
+# long phrases still fit the terminal.
+_ui_figlet_level() {
+    local role=$1
+    local text=${2:-}
+    local n=${#text}
+    case "$role" in
+        cipher)
+            # Always block-letter cipher names
+            if (( n <= 10 )); then printf 'h3'
+            elif (( n <= 18 )); then printf 'h4'
+            else printf 'h5'
+            fi
+            ;;
+        word)
+            if (( n <= 4 )); then printf 'h3'
+            elif (( n <= 10 )); then printf 'h4'
+            else printf 'h5'
+            fi
+            ;;
+        root)
+            # Digital root is 1 digit — use a solid mid/large block
+            printf 'h2'
+            ;;
+        input)
+            if (( n <= 8 )); then printf 'h2'
+            elif (( n <= 16 )); then printf 'h3'
+            else printf 'h4'
+            fi
+            ;;
+        *)
+            printf 'h4'
+            ;;
+    esac
+}
+
+# True when text is mostly digits (digital roots, numeric inputs)
+_ui_is_numeric_text() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+# Render text as figlet via styla / texta title / plain centre.
+# Usage: ui_figlet <role|level> <text> <color>
+#   role: cipher | word | root | input   (auto-picks level)
+#   or an explicit styla level: program|main|h1..h5
+ui_figlet() {
+    local role_or_level=$1
+    local text=$2
+    local color=${3:-$C_TITLE}
+    local level font try
+    local role=""
+
+    [[ -n "$text" ]] || return 0
+
+    if [[ $RAW -eq 1 ]]; then
+        printf '  %s\n' "$text"
+        return 0
+    fi
+
+    case "$role_or_level" in
+        cipher|word|root|input)
+            role=$role_or_level
+            level=$(_ui_figlet_level "$role" "$text")
+            ;;
+        program|main|main_found|main_missing|h1|h2|h3|h4|h5|h6|line)
+            level=$role_or_level
+            ;;
+        *)
+            level=h4
+            ;;
+    esac
+
+    # Digits: many decorative figlet fonts are blank — prefer slant/big/standard
+    # via texta title first (works for digital roots 1–9 and numeric inputs).
+    if _ui_is_numeric_text "$text" || [[ "$role" == "root" ]]; then
+        if command -v figlet >/dev/null 2>&1 && [[ -n "$TEXTA" ]]; then
+            for font in slant big standard small smslant; do
+                if run_texta title "$font" "$text" -centre full "${BOLD}${color}" 2>/dev/null; then
+                    return 0
+                fi
+            done
+        fi
+        # styla h5 uses "small" which renders digits reliably
+        if run_styla title h5 "$text" "${BOLD}${color}"; then
+            return 0
+        fi
+        if run_styla title main "$text" "${BOLD}${color}"; then
+            return 0
+        fi
+        run_texta center full "${BOLD}${color}${text}${NORM}"
+        return 0
+    fi
+
+    # Letters / words / cipher names — styla levels first
+    if run_styla title "$level" "$text" "${BOLD}${color}"; then
+        return 0
+    fi
+    for try in h3 h4 h5 main h2; do
+        [[ "$try" == "$level" ]] && continue
+        if run_styla title "$try" "$text" "${BOLD}${color}"; then
+            return 0
+        fi
+    done
+    if command -v figlet >/dev/null 2>&1 && [[ -n "$TEXTA" ]]; then
+        for font in slant big standard small smslant; do
+            if run_texta title "$font" "$text" -centre full "${BOLD}${color}" 2>/dev/null; then
+                return 0
+            fi
+        done
+    fi
+    run_texta center full "${BOLD}${color}${text}${NORM}"
+}
+
+# Cipher block title — always figlet, per-cipher accent colour
+cipher_heading() {
+    local label=$1
+    local _unused_fig=${2:-1}   # kept for call-site compat; always figlet now
+    local accent=${3:-$C_CIPHER}
+    if [[ $RAW -eq 1 ]]; then
+        printf '\n  · %s\n' "$label"
+        return
+    fi
+    ui_blank 1
+    ui_figlet cipher "$label" "$accent"
+    ui_border_inner 48 "─" "$accent"
+}
+
+# Digital-root answer block — figlet the number, label above
+ui_root_figlet() {
+    local root=$1
+    local accent=${2:-$C_HI_G}
+    local total=${3:-}
+
+    if [[ $RAW -eq 1 ]]; then
+        printf '  digital root %s\n' "$root"
+        [[ -n "$total" ]] && printf '  total %s\n' "$total"
+        return
+    fi
+
+    ui_blank 1
+    run_styla title line "digital root" "${C_MUTE}" 2>/dev/null \
+        || run_texta center full "${C_MUTE}digital root${NORM}"
+    ui_figlet root "$root" "$accent"
+    if [[ -n "$total" ]]; then
+        ui_panel_row "${C_KEY}total${NORM}  ${C_RESULT_HI}${total}${NORM}" "$accent"
+    fi
+}
+
+footer() {
+    if [[ $RAW -eq 1 ]]; then
+        return 0
+    fi
+    ui_blank 1
+    ui_border_full "─" "$C_DIM"
+    if [[ -n "$TEXTA" ]]; then
+        run_texta edges \
+            "${C_ACCENT}·${NORM}" \
+            "${C_MUTE}numba ${C_TITLE}${VERSION}${NORM}" \
+            "$(tagline_coloured)"
+    else
+        run_texta right 2 "${C_MUTE}..numba ${C_TITLE}${VERSION}${NORM}"
+    fi
+    ui_border_full "═" "$C_HI_B"
+}
+
+die() {
+    if _numba_color_on 2>/dev/null; then
+        printf '%sERROR:%s numba: %s%s%s\n' "$C_WARN" "$NORM" "$BOLD" "$*" "$NORM" >&2
+    else
+        printf 'ERROR: numba: %s\n' "$*" >&2
+    fi
+    exit 1
+}
+
+usage() {
+    # Beautiful help when TTY + tools available; plain otherwise
+    if [[ $RAW -eq 0 && -t 1 && ( -n "$STYLA" || -n "$TEXTA" ) ]]; then
+        program_title "help · public-standard gematria"
+        ui_blank 1
+        run_styla title h2 "Usage" "${C_HI_B_B}" 2>/dev/null \
+            || run_texta center full "${C_HI_B_B}Usage${NORM}"
+        ui_border_inner 36 "·" "$C_ACCENT"
+        ui_label "${BOLD}${C_TITLE}numba${NORM}                              ${C_MUTE}interactive menu${NORM}"
+        ui_label "${BOLD}${C_TITLE}numba${NORM} ${C_HI_Y}\"hello world\"${NORM}              ${C_C3}classic four${NORM}"
+        ui_label "${BOLD}${C_TITLE}numba --all${NORM} ${C_HI_Y}\"hello world\"${NORM}         ${C_C5}full suite${NORM}"
+        ui_label "${BOLD}${C_TITLE}numba word${NORM} ${C_HI_Y}\"hi\"${NORM} ${C_C12}jewish${NORM}            ${C_MUTE}one cipher${NORM}"
+        ui_label "${BOLD}${C_TITLE}numba file${NORM} ${C_HI_Y}path.txt${NORM} ${C_CIPHER}[cipher]${NORM}"
+        ui_label "${BOLD}${C_TITLE}numba alphabets${NORM}                     ${C_MUTE}all tables${NORM}"
+        ui_label "${BOLD}${C_TITLE}numba root${NORM} ${C_HI_G}12345${NORM}                     ${C_MUTE}digital root${NORM}"
+        ui_label "${BOLD}${C_TITLE}numba --cipher${NORM} ${C_C1}ordinal${NORM} ${C_HI_Y}file.txt${NORM}  ${C_MUTE}words → roots${NORM}"
+        ui_blank 1
+        run_styla title h2 "Ciphers" "${C_ACCENT_B}" 2>/dev/null \
+            || run_texta center full "${C_ACCENT_B}Ciphers${NORM}"
+        ui_border_inner 36 "·" "$C_ACCENT"
+        ui_label "${C_C3}classic${NORM}   ${C_C1}ordinal${NORM} · ${C_C3}reduction${NORM} · ${C_C2}reverse${NORM} · ${C_C4}reverse_reduction${NORM}"
+        ui_label "${C_C5}extended${NORM}  ${C_C5}sumerian${NORM} · ${C_C7}rev_sumerian${NORM} · ${C_C12}jewish${NORM} · ${C_C8}standard${NORM}"
+        ui_label "           ${C_C6}chaldean${NORM} · ${C_C7}satanic${NORM} · ${C_C10}primes${NORM} · ${C_C11}trigonal${NORM} · ${C_C9}squares${NORM}"
+        ui_blank 1
+        run_styla title h2 "Options" "${C_HI_B_B}" 2>/dev/null \
+            || run_texta center full "${C_HI_B_B}Options${NORM}"
+        ui_border_inner 36 "·" "$C_EDGE"
+        ui_label "${C_HI_Y_B}-a, --all${NORM}              ${C_TEXT}full cipher suite${NORM}"
+        ui_label "${C_HI_Y_B}-c, --cipher SPEC${NORM}    ${C_TEXT}rewrite file (words → numbers)${NORM}"
+        ui_label "${C_HI_Y_B}--value root|total|both${NORM} ${C_TEXT}rewrite value (default root)${NORM}"
+        ui_label "${C_HI_Y_B}-r, --raw${NORM}              ${C_TEXT}plain output${NORM}"
+        ui_label "${C_HI_Y_B}-q, --quiet${NORM}            ${C_TEXT}total only (needs one cipher)${NORM}"
+        ui_label "${C_HI_Y_B}-h, --help${NORM}             ${C_TEXT}this help${NORM}"
+        ui_label "${C_HI_Y_B}-v, --version${NORM}          ${C_TEXT}version + deps${NORM}"
+        ui_blank 1
+        run_texta center full "${C_MUTE}methodology · ${C_TEXT}additive a–z sums${C_MUTE} · ${C_HI_G}digital roots 1–9${NORM}"
+        footer
+        return
+    fi
+    cat <<EOF
+numba ${VERSION} — letter/number ciphers & digital roots
+
+Usage:
+  numba                              interactive
+  numba "hello world"                classic four
+  numba --all "hello world"          full suite
+  numba word "hello" [cipher]
+  numba file path.txt [cipher]
+  numba alphabets
+  numba root 12345
+  numba --cipher ordinal file.txt    rewrite: each word → digital root
+  numba --cipher classic poem.txt    multi-cipher roots joined with ·
+  numba rewrite -c jewish story.txt
+  numba digital_root english [cipher] "text"
+
+Rewrite keeps whitespace & punctuation; only [A-Za-z]+ tokens become numbers.
+  --value root|total|both   (default root)
+  SPEC = cipher name | classic | full | comma-list (ordinal,jewish)
+
+Classic:  ordinal reduction reverse reverse_reduction
+Extended: sumerian reverse_sumerian jewish standard
+          chaldean satanic primes trigonal squares
+
+Options: -a/--all  -c/--cipher  --value  -r/--raw  -q/--quiet  -h  -v
+Depends: texta, styla (optional layout), figlet (optional titles)
+Legacy:  numba.legacy
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Letter normalisation
+# ---------------------------------------------------------------------------
+clean_letters() {
+    local s=$1
+    if command -v iconv >/dev/null 2>&1; then
+        s=$(printf '%s' "$s" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null || printf '%s' "$s")
+    fi
+    printf '%s' "$s" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z'
+}
+
+# ---------------------------------------------------------------------------
+# Cipher name normalisation
+# ---------------------------------------------------------------------------
+normalise_cipher() {
+    local k
+    k=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr '-' '_')
+    case "$k" in
+        ordinal|simple|english_ordinal|english) printf 'ordinal' ;;
+        reduction|full_reduction|pythagorean|pythag|reduced) printf 'reduction' ;;
+        reverse|reverse_ordinal|rev) printf 'reverse' ;;
+        reverse_reduction|rev_reduction|reverse_reduced) printf 'reverse_reduction' ;;
+        sumerian|english_sumerian|english_gematria) printf 'sumerian' ;;
+        reverse_sumerian|rev_sumerian) printf 'reverse_sumerian' ;;
+        jewish|latin|latin_jewish|agrippa) printf 'jewish' ;;
+        standard|extended|english_extended|english_standard) printf 'standard' ;;
+        chaldean|chaldee) printf 'chaldean' ;;
+        satanic) printf 'satanic' ;;
+        primes|prime) printf 'primes' ;;
+        trigonal|triangular|triangle) printf 'trigonal' ;;
+        squares|square) printf 'squares' ;;
+        all|classic|default) printf 'classic' ;;
+        full|everything|suite) printf 'full' ;;
+        *) printf '%s' "$k" ;;
+    esac
+}
+
+is_known_cipher() {
+    local c
+    c=$(normalise_cipher "$1")
+    case "$c" in
+        ordinal|reduction|reverse|reverse_reduction|\
+        sumerian|reverse_sumerian|jewish|standard|\
+        chaldean|satanic|primes|trigonal|squares|\
+        classic|full|all)
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Cipher maps
+# ---------------------------------------------------------------------------
+_PRIMES=(2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59 61 67 71 73 79 83 89 97 101)
+
+build_cipher() {
+    local kind
+    kind=$(normalise_cipher "$1")
+    local i c
+    unset CIPHER_MAP 2>/dev/null || true
+    declare -gA CIPHER_MAP=()
+
+    case "$kind" in
+        ordinal)
+            i=1
+            for c in {a..z}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            ;;
+        reduction)
+            i=1
+            for c in {a..i}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            i=1
+            for c in {j..r}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            i=1
+            for c in {s..z}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            ;;
+        reverse)
+            i=1
+            for c in {z..a}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            ;;
+        reverse_reduction)
+            i=1
+            for c in {z..r}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            i=1
+            for c in {q..i}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            i=1
+            for c in {h..a}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            ;;
+        sumerian)
+            i=1
+            for c in {a..z}; do CIPHER_MAP[$c]=$((i * 6)); ((i++)); done
+            ;;
+        reverse_sumerian)
+            i=1
+            for c in {z..a}; do CIPHER_MAP[$c]=$((i * 6)); ((i++)); done
+            ;;
+        jewish)
+            local -a jmap=(
+                a:1 b:2 c:3 d:4 e:5 f:6 g:7 h:8 i:9
+                j:600
+                k:10 l:20 m:30 n:40 o:50 p:60 q:70 r:80 s:90
+                t:100 u:200
+                v:700 w:900
+                x:300 y:400 z:500
+            )
+            local pair key val
+            for pair in "${jmap[@]}"; do
+                key=${pair%%:*}
+                val=${pair#*:}
+                CIPHER_MAP[$key]=$val
+            done
+            ;;
+        standard)
+            i=1
+            for c in {a..i}; do CIPHER_MAP[$c]=$i; ((i++)); done
+            i=1
+            for c in {j..r}; do CIPHER_MAP[$c]=$((i * 10)); ((i++)); done
+            i=1
+            for c in {s..z}; do CIPHER_MAP[$c]=$((i * 100)); ((i++)); done
+            ;;
+        chaldean)
+            local -a cmap=(
+                a:1 b:2 c:3 d:4 e:5 f:8 g:3 h:5 i:1 j:1
+                k:2 l:3 m:4 n:5 o:7 p:8 q:1 r:2 s:3 t:4
+                u:6 v:6 w:6 x:5 y:1 z:7
+            )
+            local pair key val
+            for pair in "${cmap[@]}"; do
+                key=${pair%%:*}
+                val=${pair#*:}
+                CIPHER_MAP[$key]=$val
+            done
+            ;;
+        satanic)
+            i=1
+            for c in {a..z}; do CIPHER_MAP[$c]=$((i + 35)); ((i++)); done
+            ;;
+        primes)
+            i=0
+            for c in {a..z}; do CIPHER_MAP[$c]=${_PRIMES[$i]}; ((i++)); done
+            ;;
+        trigonal)
+            i=1
+            for c in {a..z}; do CIPHER_MAP[$c]=$((i * (i + 1) / 2)); ((i++)); done
+            ;;
+        squares)
+            i=1
+            for c in {a..z}; do CIPHER_MAP[$c]=$((i * i)); ((i++)); done
+            ;;
+        *)
+            die "Unknown cipher '$1'. Use: numba alphabets  (or --help)"
+            ;;
+    esac
+}
+
+cipher_label() {
+    local kind
+    kind=$(normalise_cipher "$1")
+    case "$kind" in
+        ordinal)            printf 'Ordinal' ;;
+        reduction)          printf 'Reduction' ;;
+        reverse)            printf 'Reverse' ;;
+        reverse_reduction)  printf 'Reverse Reduction' ;;
+        sumerian)           printf 'Sumerian' ;;
+        reverse_sumerian)   printf 'Reverse Sumerian' ;;
+        jewish)             printf 'Jewish (Latin)' ;;
+        standard)           printf 'Standard (Extended)' ;;
+        chaldean)           printf 'Chaldean' ;;
+        satanic)            printf 'Satanic' ;;
+        primes)             printf 'Primes' ;;
+        trigonal)           printf 'Trigonal' ;;
+        squares)            printf 'Squares' ;;
+        *)                  printf '%s' "$1" ;;
+    esac
+}
+
+cipher_description() {
+    local kind
+    kind=$(normalise_cipher "$1")
+    case "$kind" in
+        ordinal)
+            printf 'Simple / English Ordinal: A=1, B=2 … Z=26. Additive sum of letter positions.'
+            ;;
+        reduction)
+            printf 'Full Reduction / Pythagorean: A–I=1–9, J–R=1–9, S–Z=1–8 (digital root of ordinal).'
+            ;;
+        reverse)
+            printf 'Reverse Ordinal: Z=1, Y=2 … A=26. Additive sum of reversed positions.'
+            ;;
+        reverse_reduction)
+            printf 'Reverse Reduction: reverse map folded to 1–9 (Z–R, Q–I, H–A cycles).'
+            ;;
+        sumerian)
+            printf 'English Sumerian: ordinal × 6 (A=6, B=12 … Z=156). Public “English gematria” map.'
+            ;;
+        reverse_sumerian)
+            printf 'Reverse Sumerian: reverse ordinal × 6 (Z=6 … A=156).'
+            ;;
+        jewish)
+            printf 'Latin / Jewish (Agrippa): A–I=1–9, K–S=10–90, T/U/X/Y/Z=100–500; J=600, V=700, W=900.'
+            ;;
+        standard)
+            printf 'English Extended / Standard: A–I=1–9, J–R=10–90, S–Z=100–800 (ones/tens/hundreds).'
+            ;;
+        chaldean)
+            printf 'Chaldean numerology: fixed 1–8 vibration map (no letter is 9). A=1, B=2 … F=8, O=7, Z=7.'
+            ;;
+        satanic)
+            printf 'Satanic: A=36 … Z=61 (ordinal+35). 36th triangle=666; “satanic gematria”=666 here.'
+            ;;
+        primes)
+            printf 'Primes: letter position → nth prime (A=2, B=3, C=5 … Z=101).'
+            ;;
+        trigonal)
+            printf 'Trigonal (triangular): n(n+1)/2 for ordinal n (A=1, B=3, C=6 … Z=351).'
+            ;;
+        squares)
+            printf 'Squares: n² for ordinal n (A=1, B=4, C=9 … Z=676).'
+            ;;
+        *)
+            printf ''
+            ;;
+    esac
+}
+
+_value_field_width() {
+    local maxw=2 v len
+    for v in "$@"; do
+        len=${#v}
+        (( len > maxw )) && maxw=$len
+    done
+    printf '%s' "$maxw"
+}
+
+digital_root() {
+    local n=$1
+    n=$(printf '%s' "$n" | tr -cd '0-9')
+    [[ -z "$n" ]] && { printf '0'; return; }
+    while [[ ${#n} -gt 1 ]]; do
+        local sum=0 i
+        for ((i=0; i<${#n}; i++)); do
+            sum=$((sum + ${n:i:1}))
+        done
+        n=$sum
+    done
+    printf '%s' "$n"
+}
+
+score_word() {
+    local word=$1
+    local letters ch vals="" total=0 v
+    letters=$(clean_letters "$word")
+    if [[ -z "$letters" ]]; then
+        printf '0\t\t\n'
+        return 0
+    fi
+    local i
+    for ((i=0; i<${#letters}; i++)); do
+        ch=${letters:i:1}
+        v=${CIPHER_MAP[$ch]:-0}
+        total=$((total + v))
+        if [[ -n "$vals" ]]; then
+            vals+=",$v"
+        else
+            vals="$v"
+        fi
+    done
+    printf '%s\t%s\t%s\n' "$total" "$vals" "$letters"
+}
+
+cipher_list_for() {
+    local filter
+    filter=$(normalise_cipher "${1:-classic}")
+    case "$filter" in
+        full|all)
+            if [[ $SHOW_ALL -eq 1 ]] || [[ "$filter" == "full" ]]; then
+                printf '%s\n' "${ALL_CIPHERS[@]}"
+            else
+                printf '%s\n' "${CLASSIC_CIPHERS[@]}"
+            fi
+            ;;
+        classic)
+            printf '%s\n' "${CLASSIC_CIPHERS[@]}"
+            ;;
+        *)
+            printf '%s\n' "$filter"
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Result formatting (beautiful)
+# ---------------------------------------------------------------------------
+format_cipher_result() {
+    local kind=$1
+    local phrase=$2
+    local use_figlet=${3:-0}
+    local label total_all=0 accent
+    local word w_total w_vals w_letters
+    local -a words
+
+    build_cipher "$kind"
+    label=$(cipher_label "$kind")
+    accent=$(cipher_color "$kind")
+    read -r -a words <<< "$phrase"
+
+    if [[ $QUIET -eq 1 ]]; then
+        for word in "${words[@]}"; do
+            IFS=$'\t' read -r w_total w_vals w_letters < <(score_word "$word")
+            total_all=$((total_all + w_total))
+        done
+        LAST_TOTAL=$total_all
+        LAST_ROOT=$(digital_root "$total_all")
+        printf '%s\n' "$total_all"
+        return 0
+    fi
+
+    # Cipher name always figlet (use_figlet kept for API compat)
+    cipher_heading "$label" 1 "$accent"
+
+    local desc
+    desc=$(cipher_description "$kind")
+    if [[ -n "$desc" ]]; then
+        if [[ $RAW -eq 1 ]]; then
+            printf '  %s\n' "$desc"
+        else
+            run_texta center full "${C_MUTE}${desc}${NORM}"
+        fi
+    fi
+
+    local wi=0
+    for word in "${words[@]}"; do
+        ((wi++)) || true
+        IFS=$'\t' read -r w_total w_vals w_letters < <(score_word "$word")
+        total_all=$((total_all + w_total))
+
+        # Input word as figlet (gold / yellow)
+        ui_blank 1
+        ui_figlet word "$word" "$C_HI_Y"
+
+        if [[ -z "$w_letters" ]]; then
+            ui_panel_row "${BOLD}${accent}${wi}${NORM}  ${C_MUTE}(no letters)${NORM}" "$accent"
+            continue
+        fi
+
+        ui_panel_row "${C_MUTE}word ${BOLD}${accent}${wi}${NORM}  ${C_MUTE}· ${C_TEXT}${#w_letters} letters${NORM}" "$accent"
+
+        local -a nums=()
+        local fw=2 row_l="" row_n=""
+        if [[ -n "$w_vals" ]]; then
+            IFS=',' read -r -a nums <<< "$w_vals"
+            fw=$(_value_field_width "${nums[@]}")
+        fi
+
+        row_l=$(colorise_letters_row "$fw" "$w_letters")
+        row_n=$(colorise_numbers_row "$fw" "${nums[@]}")
+
+        ui_panel_row "$row_l" "$accent"
+        ui_panel_row "$row_n" "$accent"
+        ui_panel_row "${C_KEY}sum${NORM}  ${C_RESULT_HI}${w_total}${NORM}" "$accent"
+    done
+
+    LAST_TOTAL=$total_all
+    LAST_ROOT=$(digital_root "$total_all")
+    ui_border_inner 40 "·" "$accent"
+    # Soft total line + large figlet digital root
+    ui_panel_row "${C_KEY}total${NORM}  ${C_RESULT_HI}${total_all}${NORM}" "$accent"
+    ui_root_figlet "$LAST_ROOT" "$C_HI_G" ""
+}
+
+analyse_text() {
+    local phrase=$1
+    local cipher_filter=${2:-classic}
+    local c
+    local -a list=()
+
+    if [[ -z "$(clean_letters "$phrase")" && ! "$phrase" =~ [0-9] ]]; then
+        if [[ "$phrase" =~ ^[0-9[:space:]]+$ ]]; then
+            cmd_root "$phrase"
+            return
+        fi
+        die "No letters found in input."
+    fi
+
+    cipher_filter=$(normalise_cipher "$cipher_filter")
+    if [[ $SHOW_ALL -eq 1 ]]; then
+        case "$cipher_filter" in
+            classic|all|full) cipher_filter=full ;;
+        esac
+    fi
+    if [[ "$cipher_filter" == "all" ]]; then
+        cipher_filter=classic
+    fi
+
+    if [[ $QUIET -eq 1 ]]; then
+        case "$cipher_filter" in
+            classic|full)
+                die "quiet mode needs a single cipher name."
+                ;;
+        esac
+        format_cipher_result "$cipher_filter" "$phrase" 0
+        return
+    fi
+
+    program_title
+    ui_blank 1
+    run_styla title line "analysis" "$C_ACCENT" 2>/dev/null \
+        || run_texta center full "${C_ACCENT}analysis${NORM}"
+    ui_border_full "─" "$C_EDGE"
+
+    # Whole input phrase as figlet (primary focal word art)
+    run_styla title line "input" "${C_MUTE}" 2>/dev/null \
+        || run_texta center full "${C_MUTE}input${NORM}"
+    ui_figlet input "$phrase" "$C_HI_Y"
+
+    local cleaned
+    cleaned=$(clean_letters "$phrase" | sed 's/./& /g')
+    cleaned=${cleaned%% }
+    ui_kv "clean" "$cleaned" "$C_KEY" "$C_TEXT" "$C_EDGE2"
+    ui_border_full "─" "$C_EDGE"
+
+    while IFS= read -r c; do
+        [[ -n "$c" ]] && list+=("$c")
+    done < <(cipher_list_for "$cipher_filter")
+
+    for c in "${list[@]}"; do
+        format_cipher_result "$c" "$phrase" 1
+    done
+
+    footer
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+cmd_alphabets() {
+    local c ch i row start end fw accent
+    local -a vals nums_slice letters_slice
+    program_title "cipher alphabets · public maps"
+    ui_blank 1
+    run_styla title main "Alphabets" "${C_TITLE_B}" 2>/dev/null \
+        || run_styla title h1 "Alphabets" "$C_TITLE" 2>/dev/null \
+        || run_texta center full "${C_TITLE_B}Alphabets${NORM}"
+    ui_border_inner 50 "─" "$C_ACCENT"
+    ui_label "${C_MUTE}Methodology: ${C_TEXT}additive sum${C_MUTE} of letter values · ${C_HI_Y}a–z only${C_MUTE} · case-insensitive${NORM}"
+    ui_blank 1
+
+    local idx=0
+    for c in "${ALL_CIPHERS[@]}"; do
+        ((idx++)) || true
+        build_cipher "$c"
+        accent=$(cipher_color "$c")
+
+        if [[ $RAW -eq 0 ]]; then
+            ui_blank 1
+            ui_figlet cipher "$(cipher_label "$c")" "$accent"
+        else
+            printf '\n  %s\n' "$(cipher_label "$c")"
+        fi
+
+        if [[ $RAW -eq 1 ]]; then
+            printf '  %s\n' "$(cipher_description "$c")"
+        else
+            run_texta center full "${C_MUTE}$(cipher_description "$c")${NORM}"
+        fi
+        ui_border_inner 52 "·" "$accent"
+
+        vals=()
+        for ch in {a..z}; do
+            vals+=("${CIPHER_MAP[$ch]}")
+        done
+        fw=$(_value_field_width "${vals[@]}")
+
+        for row in 0 1; do
+            start=$((row * 13))
+            end=$((start + 12))
+            local row_l="" row_n="" letters_chunk="" 
+            local -a num_chunk=()
+            i=0
+            for ch in {a..z}; do
+                if (( i >= start && i <= end )); then
+                    letters_chunk+="$ch"
+                    num_chunk+=("${CIPHER_MAP[$ch]}")
+                fi
+                ((i++))
+            done
+            row_l=$(colorise_letters_row "$fw" "$letters_chunk")
+            row_n=$(colorise_numbers_row "$fw" "${num_chunk[@]}")
+            ui_panel_row "$row_l" "$accent"
+            ui_panel_row "$row_n" "$accent"
+        done
+        ui_blank 1
+    done
+    footer
+}
+
+cmd_root() {
+    local raw=$*
+    local digits root
+    digits=$(printf '%s' "$raw" | tr -cd '0-9')
+    [[ -n "$digits" ]] || die "root requires digits."
+    root=$(digital_root "$digits")
+    if [[ $QUIET -eq 1 ]]; then
+        printf '%s\n' "$root"
+        return
+    fi
+
+    program_title "digital root · repeated digit sum"
+    ui_blank 1
+    run_styla title line "number" "${C_MUTE}" 2>/dev/null \
+        || run_texta center full "${C_MUTE}number${NORM}"
+    # Show the source number in figlet when it isn't huge
+    if (( ${#digits} <= 12 )); then
+        ui_figlet input "$digits" "$C_NUM"
+    else
+        ui_kv "number" "$digits" "$C_KEY" "${BOLD}${C_NUM}" "$C_NUM"
+    fi
+
+    local n=$digits step=0
+    local chain="${BOLD}${C_NUM}${digits}${NORM}"
+    while [[ ${#n} -gt 1 ]]; do
+        local sum=0 i
+        for ((i=0; i<${#n}; i++)); do
+            sum=$((sum + ${n:i:1}))
+        done
+        n=$sum
+        if [[ ${#n} -eq 1 ]]; then
+            chain+="  ${C_MUTE}→${NORM}  ${C_ROOT_HI}${n}${NORM}"
+        else
+            chain+="  ${C_MUTE}→${NORM}  ${C_NUM2}${n}${NORM}"
+        fi
+        ((step++)) || true
+        (( step > 20 )) && break
+    done
+    ui_border_inner 40 "·" "$C_HI_G"
+    ui_panel_row "${C_KEY}chain${NORM}  ${chain}" "$C_HI_G"
+    # Final answer as large figlet
+    ui_root_figlet "$root" "$C_HI_G" ""
+    footer
+}
+
+cmd_file() {
+    local path=$1
+    local cipher=${2:-classic}
+    local line n=0
+    [[ -f "$path" ]] || die "File not found: $path"
+
+    program_title "file · $(basename "$path")"
+    ui_blank 1
+    run_styla title h2 "File" "${C_TITLE_B}" 2>/dev/null \
+        || run_styla title line "File" "$C_TITLE" \
+        || run_texta center full "${C_TITLE_B}File${NORM}"
+    ui_kv "path" "$path" "$C_KEY" "$C_TEXT" "$C_EDGE"
+    ui_border_full "─" "$C_EDGE"
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "${line// }" ]] && continue
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        ((n++)) || true
+
+        ui_blank 1
+        run_styla title line "line ${n}" "${C_ACCENT_B}" 2>/dev/null \
+            || run_texta center full "${C_ACCENT_B}── line ${n} ──${NORM}"
+        ui_border_inner 28 "─" "$C_ACCENT"
+        ui_figlet input "$line" "$C_HI_Y"
+
+        local filter
+        filter=$(normalise_cipher "$cipher")
+        if [[ $SHOW_ALL -eq 1 ]]; then
+            case "$filter" in classic|all|full) filter=full ;; esac
+        fi
+        [[ "$filter" == "all" ]] && filter=classic
+        local c
+        local -a list=()
+        while IFS= read -r c; do
+            [[ -n "$c" ]] && list+=("$c")
+        done < <(cipher_list_for "$filter")
+        local fig=0
+        [[ ${#list[@]} -eq 1 ]] && fig=1
+        for c in "${list[@]}"; do
+            format_cipher_result "$c" "$line" "$fig"
+        done
+    done <"$path"
+    footer
+}
+
+cmd_interactive() {
+    local choice text
+    program_title "interactive · choose a path"
+    ui_blank 1
+    run_styla title h2 "Menu" "${C_ACCENT_B}" 2>/dev/null \
+        || run_styla title line "Menu" "$C_ACCENT" \
+        || run_texta center full "${C_ACCENT_B}Menu${NORM}"
+    ui_border_inner 32 "·" "$C_ACCENT"
+    ui_blank 1
+    ui_panel_row "${BOLD}${C_C1}[1]${NORM}  ${C_TEXT}analyse text${NORM}  ${C_MUTE}·${NORM} ${C_C2}classic four${NORM}" "$C_C1"
+    ui_panel_row "${BOLD}${C_C3}[2]${NORM}  ${C_TEXT}analyse text${NORM}  ${C_MUTE}·${NORM} ${C_C4}full suite${NORM}" "$C_C3"
+    ui_panel_row "${BOLD}${C_C5}[3]${NORM}  ${C_TEXT}show alphabets${NORM}" "$C_C5"
+    ui_panel_row "${BOLD}${C_C7}[4]${NORM}  ${C_TEXT}digital root of a number${NORM}" "$C_C7"
+    ui_panel_row "${BOLD}${C_MUTE}[q]${NORM}  ${C_MUTE}quit${NORM}" "$C_DIM"
+    ui_blank 1
+    ui_border_full "─" "$C_EDGE"
+
+    if [[ -n "$TEXTA" && $RAW -eq 0 ]]; then
+        run_texta left 2 "${BOLD}${C_PROMPT}choice:${NORM} " -inline
+    else
+        printf '  choice: '
+    fi
+    read -r choice
+    printf '\n'
+
+    case "$choice" in
+        1)
+            run_texta left 2 "${C_HI_Y_B}text or .txt file:${NORM} " -inline 2>/dev/null || printf '  text or .txt file: '
+            read -r text
+            printf '\n'
+            if [[ "$text" == *.txt && -f "$text" ]]; then
+                cmd_file "$text" classic
+            else
+                analyse_text "$text" classic
+            fi
+            ;;
+        2)
+            SHOW_ALL=1
+            run_texta left 2 "${C_HI_Y_B}text or .txt file:${NORM} " -inline 2>/dev/null || printf '  text or .txt file: '
+            read -r text
+            printf '\n'
+            if [[ "$text" == *.txt && -f "$text" ]]; then
+                cmd_file "$text" full
+            else
+                analyse_text "$text" full
+            fi
+            ;;
+        3) cmd_alphabets ;;
+        4)
+            run_texta left 2 "${C_HI_Y_B}number:${NORM} " -inline 2>/dev/null || printf '  number: '
+            read -r text
+            printf '\n'
+            cmd_root "$text"
+            ;;
+        q|Q|quit) exit 0 ;;
+        *) die "Unknown choice." ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Rewrite mode — words → cipher values, formatting preserved
+# ---------------------------------------------------------------------------
+# Expand a cipher SPEC into REWRITE_CIPHERS: name | classic | full | a,b,c
+rewrite_set_ciphers() {
+    local spec=$1
+    local part n
+    REWRITE_CIPHERS=()
+    # comma / plus / space separated
+    spec=$(printf '%s' "$spec" | tr '[:upper:]' '[:lower:]' | tr '+/|' ',,,')
+    IFS=',' read -r -a parts <<< "$spec"
+    for part in "${parts[@]}"; do
+        part=${part// /}
+        [[ -z "$part" ]] && continue
+        n=$(normalise_cipher "$part")
+        case "$n" in
+            classic|all)
+                REWRITE_CIPHERS+=("${CLASSIC_CIPHERS[@]}")
+                ;;
+            full)
+                REWRITE_CIPHERS+=("${ALL_CIPHERS[@]}")
+                ;;
+            ordinal|reduction|reverse|reverse_reduction|\
+            sumerian|reverse_sumerian|jewish|standard|\
+            chaldean|satanic|primes|trigonal|squares)
+                REWRITE_CIPHERS+=("$n")
+                ;;
+            *)
+                die "Unknown cipher in --cipher: '$part'  (try: numba alphabets)"
+                ;;
+        esac
+    done
+    [[ ${#REWRITE_CIPHERS[@]} -gt 0 ]] || die "--cipher needs at least one cipher name."
+}
+
+# Is this a cipher SPEC (not a filename)?
+rewrite_looks_like_spec() {
+    local s=$1
+    local n part
+    [[ -z "$s" ]] && return 1
+    # path-like → file
+    [[ "$s" == */* || "$s" == .* || "$s" == - ]] && return 1
+    [[ -f "$s" ]] && return 1
+    # comma list of known names
+    s=$(printf '%s' "$s" | tr '[:upper:]' '[:lower:]' | tr '+/|' ',,,')
+    IFS=',' read -r -a parts <<< "$s"
+    for part in "${parts[@]}"; do
+        part=${part// /}
+        [[ -z "$part" ]] && continue
+        n=$(normalise_cipher "$part")
+        case "$n" in
+            classic|full|all|\
+            ordinal|reduction|reverse|reverse_reduction|\
+            sumerian|reverse_sumerian|jewish|standard|\
+            chaldean|satanic|primes|trigonal|squares) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# Score one word under current CIPHER_MAP → value string for REWRITE_VALUE
+rewrite_score_word() {
+    local word=$1
+    local total root
+    IFS=$'\t' read -r total _ _ < <(score_word "$word")
+    root=$(digital_root "$total")
+    case "$REWRITE_VALUE" in
+        total) printf '%s' "$total" ;;
+        both)  printf '%s(%s)' "$total" "$root" ;;
+        root|*) printf '%s' "$root" ;;
+    esac
+}
+
+# Map one alphabetic token through all REWRITE_CIPHERS
+rewrite_token() {
+    local word=$1
+    local c vals="" v
+    local letters
+    letters=$(clean_letters "$word")
+    if [[ -z "$letters" ]]; then
+        printf '%s' "$word"
+        return
+    fi
+    for c in "${REWRITE_CIPHERS[@]}"; do
+        build_cipher "$c"
+        v=$(rewrite_score_word "$word")
+        if [[ -n "$vals" ]]; then
+            vals+="${REWRITE_SEP}${v}"
+        else
+            vals="$v"
+        fi
+    done
+    printf '%s' "$vals"
+}
+
+# Transform one line: keep non-letters, replace word tokens.
+# Words = letters with optional internal apostrophes (don't, it's).
+rewrite_line() {
+    local rest=$1
+    local out="" word non
+    while [[ -n "$rest" ]]; do
+        if [[ "$rest" =~ ^([A-Za-z]+(\'[A-Za-z]+)*)(.*)$ ]]; then
+            word=${BASH_REMATCH[1]}
+            rest=${BASH_REMATCH[3]}
+            out+=$(rewrite_token "$word")
+        elif [[ "$rest" =~ ^([^A-Za-z]+)(.*)$ ]]; then
+            non=${BASH_REMATCH[1]}
+            rest=${BASH_REMATCH[2]}
+            out+="$non"
+        else
+            out+="$rest"
+            break
+        fi
+    done
+    printf '%s' "$out"
+}
+
+# Rewrite a file or stdin → stdout (pure text, formatting preserved)
+cmd_rewrite() {
+    local path=${1:-}
+    local line
+    local -a ciphers_copy
+
+    if [[ ${#REWRITE_CIPHERS[@]} -eq 0 ]]; then
+        REWRITE_CIPHERS=(ordinal)
+    fi
+
+    # Meta on stderr when interactive TTY (doesn't pollute redirects)
+    if [[ -t 2 && $QUIET -eq 0 ]]; then
+        local names=""
+        local c
+        for c in "${REWRITE_CIPHERS[@]}"; do
+            [[ -n "$names" ]] && names+=","
+            names+="$c"
+        done
+        printf 'numba rewrite · cipher=%s · value=%s\n' "$names" "$REWRITE_VALUE" >&2
+    fi
+
+    if [[ -z "$path" || "$path" == "-" ]]; then
+        if [[ -t 0 ]]; then
+            die "rewrite needs a file path (or pipe stdin).  e.g. numba --cipher ordinal poem.txt"
+        fi
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            rewrite_line "$line"
+            printf '\n'
+        done
+        return 0
+    fi
+
+    [[ -f "$path" ]] || die "File not found: $path"
+    [[ -r "$path" ]] || die "Cannot read: $path"
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        rewrite_line "$line"
+        printf '\n'
+    done <"$path"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+parse_global() {
+    local -a kept=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a|--all) SHOW_ALL=1; shift ;;
+            -r|--raw) RAW=1; shift ;;
+            -q|--quiet) QUIET=1; RAW=1; shift ;;
+            -c|--cipher|--ciphers)
+                REWRITE=1
+                shift
+                local spec=${1:-}
+                [[ -n "$spec" ]] || die "--cipher needs a cipher name or a file path."
+                if rewrite_looks_like_spec "$spec"; then
+                    rewrite_set_ciphers "$spec"
+                    shift
+                elif [[ -f "$spec" || "$spec" == "-" ]]; then
+                    # numba --cipher file.txt  →  default ordinal
+                    REWRITE_CIPHERS=(ordinal)
+                    kept+=("$spec")
+                    shift
+                else
+                    # treat as cipher name even if unknown → error inside set
+                    rewrite_set_ciphers "$spec"
+                    shift
+                fi
+                ;;
+            --value)
+                shift
+                case "${1:-}" in
+                    root|total|both) REWRITE_VALUE=$1; shift ;;
+                    *) die "--value must be root, total, or both" ;;
+                esac
+                ;;
+            --value=*)
+                REWRITE_VALUE=${1#--value=}
+                case "$REWRITE_VALUE" in
+                    root|total|both) ;;
+                    *) die "--value must be root, total, or both" ;;
+                esac
+                shift
+                ;;
+            -h|--help) usage; exit 0 ;;
+            -v|--version)
+                if [[ $RAW -eq 0 && ( -n "$STYLA" || -n "$TEXTA" ) ]]; then
+                    program_title "version"
+                    ui_kv "numba" "$VERSION" "$C_KEY" "${C_RESULT_HI}" "$C_RESULT"
+                    [[ -n "$TEXTA" ]] && ui_kv "texta" "$TEXTA" "$C_KEY" "$C_C3" "$C_EDGE"
+                    [[ -n "$STYLA" ]] && ui_kv "styla" "$STYLA" "$C_KEY" "$C_C2" "$C_ACCENT"
+                    if [[ ${_NUMBA_COLOR:-0} -eq 1 ]]; then
+                        ui_kv "colour" "on · rainbow 256" "$C_KEY" "${C_OK}" "$C_OK"
+                    else
+                        ui_kv "colour" "off (TTY? or NUMBA_FORCE_COLOR=0 / -r)" "$C_KEY" "$C_MUTE" "$C_DIM"
+                    fi
+                    footer
+                else
+                    printf 'numba version %s\n' "$VERSION"
+                    [[ -n "$TEXTA" ]] && printf '  texta: %s\n' "$TEXTA"
+                    [[ -n "$STYLA" ]] && printf '  styla: %s\n' "$STYLA"
+                fi
+                exit 0
+                ;;
+            --) shift; kept+=("$@"); break ;;
+            -)
+                # stdin path for rewrite mode
+                kept+=("-")
+                shift
+                ;;
+            -*) die "Unknown option: $1" ;;
+            *) kept+=("$1"); shift ;;
+        esac
+    done
+    ARGS=("${kept[@]+"${kept[@]}"}")
+}
+
+main() {
+    parse_global "$@"
+    set -- "${ARGS[@]+"${ARGS[@]}"}"
+
+    # Rewrite mode from --cipher
+    if [[ $REWRITE -eq 1 ]]; then
+        case "${1:-}" in
+            rewrite|map|transform) shift ;;
+        esac
+        cmd_rewrite "${1:-}"
+        return
+    fi
+
+    if [[ $# -eq 0 ]]; then
+        if [[ -t 0 ]]; then
+            cmd_interactive
+        else
+            usage
+            exit 1
+        fi
+        return
+    fi
+
+    case "$1" in
+        alphabets|tables|ciphers)
+            cmd_alphabets
+            ;;
+        root|digital-root|droot)
+            shift
+            cmd_root "$@"
+            ;;
+        rewrite|map|transform)
+            shift
+            REWRITE=1
+            # allow: numba rewrite --cipher ordinal file  (flags already parsed)
+            # or:    numba rewrite ordinal file
+            if [[ -n "${1:-}" ]] && rewrite_looks_like_spec "$1"; then
+                rewrite_set_ciphers "$1"
+                shift
+            fi
+            [[ ${#REWRITE_CIPHERS[@]} -gt 0 ]] || REWRITE_CIPHERS=(ordinal)
+            cmd_rewrite "${1:-}"
+            ;;
+        word|phrase|text)
+            shift
+            local text=${1:-}
+            local cipher=${2:-classic}
+            [[ -n "$text" ]] || die "word requires text."
+            if [[ -n "${2:-}" ]] && is_known_cipher "$2"; then
+                cipher=$(normalise_cipher "$2")
+            else
+                text="$*"
+                cipher=classic
+            fi
+            analyse_text "$text" "$cipher"
+            ;;
+        file)
+            shift
+            [[ -n "${1:-}" ]] || die "file requires a path."
+            cmd_file "$1" "${2:-classic}"
+            ;;
+        digital_root)
+            shift
+            local lang=${1:-english}
+            shift || true
+            case "$lang" in
+                english|en) ;;
+                *) die "Only 'english' language is supported currently." ;;
+            esac
+            if [[ $# -eq 0 ]]; then
+                cmd_alphabets
+                run_texta left 2 "${C_HI_Y}text:${NORM} " -inline 2>/dev/null || printf '  text: '
+                local t
+                read -r t
+                printf '\n'
+                analyse_text "$t" classic
+            elif [[ $# -eq 1 ]]; then
+                if is_known_cipher "$1"; then
+                    local c
+                    c=$(normalise_cipher "$1")
+                    run_texta left 2 "${C_HI_Y}text:${NORM} " -inline 2>/dev/null || printf '  text: '
+                    read -r t
+                    printf '\n'
+                    analyse_text "$t" "$c"
+                else
+                    analyse_text "$1" classic
+                fi
+            else
+                local cipher=$1
+                shift
+                analyse_text "$*" "$(normalise_cipher "$cipher")"
+            fi
+            ;;
+        *)
+            # bare path + prior rewrite? handled above
+            # if first arg is a file and no rewrite, analyse as phrase (existing)
+            if [[ $SHOW_ALL -eq 1 ]]; then
+                analyse_text "$*" full
+            else
+                analyse_text "$*" classic
+            fi
+            ;;
+    esac
+
+    if [[ -t 1 ]]; then
+        tput sgr0 2>/dev/null || true
+    fi
+}
+
+main "$@"

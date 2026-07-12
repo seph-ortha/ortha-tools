@@ -1,0 +1,730 @@
+#!/usr/bin/env bash
+#       ____      __    __
+#      / __/___  / /___/ /___ _
+#     / /_/ __ \/ / __  / __ `/
+#    / __/ /_/ / / /_/ / /_/ /
+#   /_/  \____/_/\__,_/\__,_/
+#
+# Title:            folda
+# Author:           Seph Ortha
+# Date Created:     24th December 2023
+# Last Modified:    2026-07-11 — bulletproof rewrite (texta/styla 2.x)
+#
+# Description
+#   Inspects and fixes media folders (especially audio library layout).
+#   - Detects folder type from contents (audio / image / text / video / dir)
+#   - Shows coloured inventory of the current directory
+#   - Checks _metadata.txt, _cover.jpg, folder icon, naming convention
+#   - `folda fix` creates metadata, normalises cover name, sets icon,
+#     renames release folders from metadata fields
+#
+#   Music release naming convention:
+#       Artist _ Year _ Work _ Type
+#   Cover convention:
+#       _cover.jpg  (also accepts cover.jpg → renamed)
+#
+# Version: 2.0.0
+#
+# Usage:
+#   folda              # status report for $PWD
+#   folda fix          # apply fixes for $PWD
+#   folda -h | --help
+#   folda -v | --version
+#
+# Original (pre-rewrite) saved as: folda.legacy
+#
+set -u
+
+VERSION="2.0.0"
+FIELD_SEP=" _ "
+
+# ---------------------------------------------------------------------------
+# Bootstrap — deps, width, colours (never hang off-TTY)
+# ---------------------------------------------------------------------------
+_folda_here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+_folda_find_cmd() {
+    local name=$1
+    if command -v "$name" >/dev/null 2>&1; then
+        command -v "$name"
+        return 0
+    fi
+    if [[ -x "$_folda_here/$name" ]]; then
+        printf '%s' "$_folda_here/$name"
+        return 0
+    fi
+    return 1
+}
+
+TEXTA=$(_folda_find_cmd texta) || {
+    printf 'ERROR: folda requires texta (not found).\n' >&2
+    exit 1
+}
+STYLA=$(_folda_find_cmd styla) || STYLA=""
+HAS_FILEICON=false
+command -v fileicon >/dev/null 2>&1 && HAS_FILEICON=true
+HAS_FFPROBE=false
+command -v ffprobe >/dev/null 2>&1 && HAS_FFPROBE=true
+
+_folda_width() {
+    local w=${COLUMNS:-}
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        if [[ -t 1 ]]; then
+            w=$(tput cols 2>/dev/null || true)
+        fi
+    fi
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        w=80
+    fi
+    printf '%s' "$w"
+}
+TWIDTH=$(_folda_width)
+
+_folda_tput() {
+    if [[ -t 1 ]] || [[ -n "${FOLDA_FORCE_COLOR:-}" ]]; then
+        # shellcheck disable=SC2086
+        tput "$@" 2>/dev/null || true
+    fi
+}
+
+NORM=$(_folda_tput sgr0)
+# palette
+C() { _folda_tput setaf "$1"; }
+COL_TITLE=$(C 27)
+COL_TEXT=$(C 147)
+COL_GREY=$(C 243)
+COL_GOLD=$(C 144)
+COL_WARN=$(C 208)
+COL_OK=$(C 46)
+COL_HI_Y=$(C 229)
+COL_HI_B=$(C 51)
+COL_HI_P=$(C 212)
+COL_NUM=$(C 42)
+COL_DIR=$(C 68)
+COL_AUDIO=$(C 81)
+COL_IMAGE=$(C 192)
+COL_BORDER=$(C 207)
+COL_PROMPT=$(C 144)
+
+# library roots (override with env)
+AUDIO_LIBRARY=${FOLDA_AUDIO_LIBRARY:-/Volumes/audio/audio_library}
+IMAGE_LIBRARY=${FOLDA_IMAGE_LIBRARY:-/Volumes/image/image_library}
+TEXT_LIBRARY=${FOLDA_TEXT_LIBRARY:-/Volumes/text/text_library}
+VIDEO_LIBRARY=${FOLDA_VIDEO_LIBRARY:-/Volumes/video/video_library}
+
+AUDIO_EXTS=(wav mp3 flac aif aiff m4a ogg)
+IMAGE_EXTS=(jpg jpeg png gif webp)
+TEXT_EXTS=(txt pdf doc docx md)
+VIDEO_EXTS=(avi mpg mpeg mp4 mkv mov webm m4v)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+die() { printf 'ERROR: folda: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+       ____      __    __
+      / __/___  / /___/ /___ _
+     / /_/ __ \/ / __  / __ `/
+    / __/ /_/ / / /_/ / /_/ /
+   /_/  \____/_/\__,_/\__,_/
+
+Title:     folda
+Author:    Seph Ortha
+Version:   2.0.0
+Depends:   texta (required), styla (optional), fileicon (optional), ffprobe (optional)
+
+Usage:
+  folda              Status report for the current directory
+  folda fix          Apply fixes (metadata, cover name, icon, folder name)
+  folda -h|--help
+  folda -v|--version
+
+Conventions:
+  Release folder:  Artist _ Year _ Work _ Type
+  Cover art:       _cover.jpg   (cover.jpg is auto-renamed)
+  Metadata:        _metadata.txt (built from ffprobe when fixing)
+
+Environment overrides:
+  FOLDA_AUDIO_LIBRARY  FOLDA_IMAGE_LIBRARY
+  FOLDA_TEXT_LIBRARY   FOLDA_VIDEO_LIBRARY
+  FOLDA_FORCE_COLOR=1  force colour off-TTY
+
+Legacy script kept as:  folda.legacy
+EOF
+}
+
+run_texta() { "$TEXTA" "$@"; }
+run_styla() {
+    if [[ -n "$STYLA" ]]; then
+        "$STYLA" "$@"
+    fi
+}
+
+print_center() { run_texta center full "${1:-}" ; }
+print_left()   { run_texta left "${1:-0}" "${2:-}" ; }
+print_border() {
+    local ch=${1:-=} color=${2:-$COL_BORDER}
+    if [[ -n "$color" ]]; then
+        run_texta repeat full "$ch" "$color"
+    else
+        run_texta repeat full "$ch"
+    fi
+}
+print_title() {
+    local text=${1:-}
+    local color=${2:-$COL_TITLE}
+    [[ -z "$text" ]] && return 0
+    if [[ -n "$STYLA" ]]; then
+        run_styla title h1 "$text" "$color" 2>/dev/null || print_center "${color}${text}${NORM}"
+    else
+        print_center "${color}${text}${NORM}"
+    fi
+}
+print_hline() {
+    local label=${1:-}
+    if [[ -n "$label" ]]; then
+        print_center "${COL_GREY}${label}${NORM}"
+    else
+        print_border "-" "$COL_GREY"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Path / environment awareness
+# ---------------------------------------------------------------------------
+PWD_NOW=$(pwd -P 2>/dev/null || pwd)
+BASE=$(basename "$PWD_NOW")
+PARENT=$(basename "$(dirname "$PWD_NOW")")
+META_FILE="$PWD_NOW/_metadata.txt"
+COVER_FILE="$PWD_NOW/_cover.jpg"
+
+detect_library_context() {
+    # Sets: ENV_KIND (audio|image|text|video|none) ENV_LEVEL (root|artist|type|release|unknown)
+    ENV_KIND=none
+    ENV_LEVEL=unknown
+    ENV_LABEL="Folder"
+    ENV_L1="" ENV_L2="" ENV_L3=""
+
+    case "$PWD_NOW" in
+        "$AUDIO_LIBRARY"|"$AUDIO_LIBRARY"/*)
+            ENV_KIND=audio
+            ENV_LABEL="Audio Library"
+            ENV_L1="Artist"; ENV_L2="Release Type"; ENV_L3="Release"
+            if [[ "$PWD_NOW" == "$AUDIO_LIBRARY" ]]; then
+                ENV_LEVEL=root
+            else
+                # depth under library root
+                local rel=${PWD_NOW#"$AUDIO_LIBRARY"/}
+                local depth
+                depth=$(awk -F/ '{print NF}' <<<"$rel")
+                case "$depth" in
+                    1) ENV_LEVEL=artist; ENV_LABEL="Artist" ;;
+                    2) ENV_LEVEL=type;   ENV_LABEL="Release Type" ;;
+                    3) ENV_LEVEL=release; ENV_LABEL="Release" ;;
+                    *) ENV_LEVEL=unknown; ENV_LABEL="Audio" ;;
+                esac
+            fi
+            ;;
+        "$IMAGE_LIBRARY"|"$IMAGE_LIBRARY"/*)
+            ENV_KIND=image; ENV_LABEL="Image Library"
+            [[ "$PWD_NOW" == "$IMAGE_LIBRARY" ]] && ENV_LEVEL=root || ENV_LEVEL=unknown
+            ;;
+        "$TEXT_LIBRARY"|"$TEXT_LIBRARY"/*)
+            ENV_KIND=text; ENV_LABEL="Text Library"
+            [[ "$PWD_NOW" == "$TEXT_LIBRARY" ]] && ENV_LEVEL=root || ENV_LEVEL=unknown
+            ;;
+        "$VIDEO_LIBRARY"|"$VIDEO_LIBRARY"/*)
+            ENV_KIND=video; ENV_LABEL="Video Library"
+            [[ "$PWD_NOW" == "$VIDEO_LIBRARY" ]] && ENV_LEVEL=root || ENV_LEVEL=unknown
+            ;;
+        *)
+            ENV_KIND=none
+            ENV_LABEL="Folder"
+            ENV_LEVEL=unknown
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Content detection
+# ---------------------------------------------------------------------------
+count_exts() {
+    local -n _exts=$1
+    local ext f n=0
+    local -a matches=()
+    shopt -s nullglob
+    for ext in "${_exts[@]}"; do
+        matches=("$PWD_NOW"/*."$ext")
+        for f in "${matches[@]}"; do
+            [[ -f "$f" ]] && ((n++)) || true
+        done
+        # uppercase variant (no-op on case-insensitive volumes)
+        matches=("$PWD_NOW"/*."${ext^^}")
+        for f in "${matches[@]}"; do
+            [[ -f "$f" ]] && ((n++)) || true
+        done
+    done
+    shopt -u nullglob
+    printf '%s' "$n"
+}
+
+count_dirs() {
+    local n=0 d
+    shopt -s nullglob
+    for d in "$PWD_NOW"/*/; do
+        [[ -d "$d" ]] && ((n++)) || true
+    done
+    shopt -u nullglob
+    printf '%s' "$n"
+}
+
+detect_folder_type() {
+    # echo audio|image|text|video|dir|empty
+    local na ni nt nv nd
+    na=$(count_exts AUDIO_EXTS)
+    ni=$(count_exts IMAGE_EXTS)
+    nt=$(count_exts TEXT_EXTS)
+    nv=$(count_exts VIDEO_EXTS)
+    nd=$(count_dirs)
+
+    local max=0 kind=empty
+    (( na > max )) && { max=$na; kind=audio; }
+    (( ni > max )) && { max=$ni; kind=image; }
+    (( nt > max )) && { max=$nt; kind=text; }
+    (( nv > max )) && { max=$nv; kind=video; }
+    (( nd > max )) && { max=$nd; kind=dir; }
+    (( max == 0 )) && kind=empty
+    # prefer dir if only dirs
+    if (( nd > 0 && na == 0 && ni == 0 && nt == 0 && nv == 0 )); then
+        kind=dir
+    fi
+    printf '%s' "$kind"
+}
+
+# ---------------------------------------------------------------------------
+# Checks
+# ---------------------------------------------------------------------------
+check_cover() {
+    # Sets COVER_STATUS=yes|no|renamable  COVER_PATH
+    COVER_STATUS=no
+    COVER_PATH=""
+    if [[ -f "$PWD_NOW/_cover.jpg" || -f "$PWD_NOW/_cover.jpeg" || -f "$PWD_NOW/_cover.png" ]]; then
+        COVER_STATUS=yes
+        for c in _cover.jpg _cover.jpeg _cover.png; do
+            [[ -f "$PWD_NOW/$c" ]] && COVER_PATH="$PWD_NOW/$c" && break
+        done
+    elif [[ -f "$PWD_NOW/cover.jpg" || -f "$PWD_NOW/cover.jpeg" || -f "$PWD_NOW/cover.png" ]]; then
+        COVER_STATUS=renamable
+        for c in cover.jpg cover.jpeg cover.png; do
+            [[ -f "$PWD_NOW/$c" ]] && COVER_PATH="$PWD_NOW/$c" && break
+        done
+    fi
+}
+
+check_metadata() {
+    META_STATUS=no
+    [[ -f "$META_FILE" ]] && META_STATUS=yes
+}
+
+check_icon() {
+    ICON_STATUS=unknown
+    if ! $HAS_FILEICON; then
+        ICON_STATUS=no_tool
+        return
+    fi
+    if fileicon test "$PWD_NOW" >/dev/null 2>&1; then
+        ICON_STATUS=yes
+    else
+        ICON_STATUS=no
+    fi
+}
+
+# Parse metadata values from _metadata.txt (ffprobe-ish / key: value)
+meta_get() {
+    local key=$1
+    [[ -f "$META_FILE" ]] || return 1
+    # prefer last matching line; trim
+    awk -F': ' -v k="$key" '
+        BEGIN{IGNORECASE=1}
+        tolower($1) ~ tolower(k) {
+            sub(/^[^:]*:[[:space:]]*/, "")
+            val=$0
+        }
+        END{ if (val != "") print val }
+    ' "$META_FILE" | tail -1
+}
+
+suggest_release_name() {
+    # Artist _ Year _ Album _ Type from metadata
+    local artist album year typ
+    artist=$(meta_get "artist" || true)
+    album=$(meta_get "album" || true)
+    year=$(meta_get "originalyear" || meta_get "date" || meta_get "year" || true)
+    # year often YYYY-MM-DD
+    if [[ "$year" =~ ((19|20)[0-9]{2}) ]]; then
+        year="${BASH_REMATCH[1]}"
+    fi
+    typ=$(meta_get "MusicBrainz Album Type" || meta_get "album_type" || true)
+    typ=$(printf '%s' "$typ" | tr '[:upper:]' '[:lower:]' | awk '{print $1}')
+    [[ -z "$typ" ]] && typ="album"
+
+    if [[ -z "$artist" && -z "$album" ]]; then
+        printf ''
+        return 1
+    fi
+    printf '%s' "${artist}${FIELD_SEP}${year}${FIELD_SEP}${album}${FIELD_SEP}${typ}"
+}
+
+# ---------------------------------------------------------------------------
+# Display
+# ---------------------------------------------------------------------------
+print_env_bar() {
+    local r1 r2 r3 r4
+    r1="root:"
+    r2="lvl.1:"
+    r3="lvl.2:"
+    r4="lvl.3:"
+    case "$ENV_LEVEL" in
+        root)    r1="${COL_HI_Y}root:${NORM} ${COL_OK}${ENV_LABEL}${NORM}" ;;
+        artist)  r1="root: ${ENV_L1:-lib}"; r2="${COL_HI_Y}lvl.1:${NORM} ${COL_OK}${BASE}${NORM}" ;;
+        type)    r2="${COL_HI_Y}lvl.2:${NORM}"; r3="${COL_OK}${BASE}${NORM}" ;;
+        release) r3="${COL_HI_Y}lvl.3:${NORM}"; r4="${COL_OK}${BASE}${NORM}" ;;
+        *)       r1="${COL_GREY}cwd${NORM}" ;;
+    esac
+    print_border "-" "$(C 45)"
+    print_center "${COL_GREY}${r1}   ${r2}   ${r3}   ${r4}${NORM}"
+    print_border "-" "$(C 45)"
+}
+
+color_for_file() {
+    local f=$1 ext
+    ext=$(printf '%s' "${f##*.}" | tr '[:upper:]' '[:lower:]')
+    case "$ext" in
+        wav|mp3|flac|aif|aiff|m4a|ogg) printf '%s' "$COL_AUDIO" ;;
+        jpg|jpeg|png|gif|webp)         printf '%s' "$COL_IMAGE" ;;
+        txt|pdf|doc|docx|md)           printf '%s' "$(C 153)" ;;
+        avi|mpg|mpeg|mp4|mkv|mov|webm) printf '%s' "$COL_AUDIO" ;;
+        *)                             printf '%s' "$COL_TEXT" ;;
+    esac
+}
+
+list_contents() {
+    local f base col n=0
+    print_hline "--------- CONTENTS ---------"
+    shopt -s nullglob
+    local items=("$PWD_NOW"/*)
+    shopt -u nullglob
+    if [[ ${#items[@]} -eq 0 ]]; then
+        print_center "${COL_GREY}(empty)${NORM}"
+        return
+    fi
+    for f in "${items[@]}"; do
+        base=$(basename "$f")
+        if [[ -d "$f" ]]; then
+            print_center "${COL_DIR}'${base}'${NORM}"
+        else
+            col=$(color_for_file "$base")
+            print_center "${col}${base}${NORM}"
+        fi
+        ((n++)) || true
+    done
+    print_hline "---------  ${n} items  ---------"
+}
+
+print_status_line() {
+    local label=$1 status=$2 detail=${3:-}
+    local scolor
+    case "$status" in
+        YES|yes|OK|ok) scolor=$COL_OK ;;
+        NO|no)         scolor=$COL_WARN ;;
+        *)             scolor=$COL_GREY ;;
+    esac
+    if [[ -n "$detail" ]]; then
+        print_center "${COL_TEXT}${label}${NORM} ${scolor}${status}${NORM}  ${COL_GREY}${detail}${NORM}"
+    else
+        print_center "${COL_TEXT}${label}${NORM} ${scolor}${status}${NORM}"
+    fi
+}
+
+show_conditions() {
+    local ftype suggested
+    ftype=$(detect_folder_type)
+    check_cover
+    check_metadata
+    check_icon
+
+    print_hline "--------- CHECK-DIRECTORY-CONDITIONS ---------"
+    print_center "${COL_GREY}folder type : ${COL_HI_B}${ftype}${NORM}"
+    print_status_line "metadata file :" "$( [[ $META_STATUS == yes ]] && echo YES || echo NO )"
+    case "$COVER_STATUS" in
+        yes)       print_status_line "cover file    :" "YES" "$(basename "$COVER_PATH")" ;;
+        renamable) print_status_line "cover file    :" "RENAME" "$(basename "$COVER_PATH") → _cover.jpg" ;;
+        *)         print_status_line "cover file    :" "NO" ;;
+    esac
+    case "$ICON_STATUS" in
+        yes)     print_status_line "folder icon   :" "YES" ;;
+        no)      print_status_line "folder icon   :" "NO" ;;
+        no_tool) print_status_line "folder icon   :" "—" "install fileicon" ;;
+        *)       print_status_line "folder icon   :" "?" ;;
+    esac
+
+    if [[ $META_STATUS == yes ]]; then
+        suggested=$(suggest_release_name || true)
+        if [[ -n "$suggested" ]]; then
+            if [[ "$BASE" == "$suggested" ]]; then
+                print_status_line "folder name   :" "YES" "matches metadata"
+            else
+                print_status_line "folder name   :" "NO" "suggest: $suggested"
+            fi
+        fi
+    fi
+    print_hline "----------------------------------------------"
+}
+
+show_fix_hints() {
+    print_hline "--------- FIX INFO ---------"
+    print_center "${COL_HI_Y}run:  folda fix${NORM}"
+    [[ $META_STATUS == no ]] && print_center "${COL_HI_B}.. will create _metadata.txt (needs ffprobe)${NORM}"
+    [[ $COVER_STATUS == renamable ]] && print_center "${COL_HI_B}.. will rename cover → _cover.jpg${NORM}"
+    [[ $COVER_STATUS == no ]] && print_center "${COL_HI_B}.. add _cover.jpg for folder icon${NORM}"
+    if [[ $COVER_STATUS == yes && $ICON_STATUS == no ]]; then
+        print_center "${COL_HI_B}.. will set folder icon from cover${NORM}"
+    fi
+    print_hline "----------------------------"
+}
+
+# ---------------------------------------------------------------------------
+# Status report
+# ---------------------------------------------------------------------------
+cmd_status() {
+    detect_library_context
+    FOLDER_TYPE=$(detect_folder_type)
+    check_cover
+    check_metadata
+    check_icon
+
+    print_border "=" "$COL_BORDER"
+    printf '\n'
+    print_env_bar
+    print_left 1 "${COL_GREY}FOLDA..${NORM}"
+    print_title "$ENV_LABEL" "$COL_TITLE"
+    if [[ "$ENV_LEVEL" != "root" && "$ENV_LEVEL" != "unknown" ]]; then
+        print_center "${COL_HI_B}${BASE}${NORM}"
+    elif [[ "$ENV_KIND" == "none" ]]; then
+        print_center "${COL_HI_B}${BASE}${NORM}"
+    fi
+    printf '\n'
+    list_contents
+    printf '\n'
+    show_conditions
+    printf '\n'
+    show_fix_hints
+    printf '\n'
+    run_texta right 1 "${COL_GREY}..by seph ortha${NORM}"
+    print_border "=" "$COL_BORDER"
+}
+
+# ---------------------------------------------------------------------------
+# Fix
+# ---------------------------------------------------------------------------
+fix_cover_name() {
+    local src dst
+    if [[ -f "$PWD_NOW/_cover.jpg" ]]; then
+        print_center "${COL_OK}cover already _cover.jpg${NORM}"
+        COVER_FILE="$PWD_NOW/_cover.jpg"
+        return 0
+    fi
+    for src in cover.jpg cover.jpeg cover.png COVER.JPG; do
+        if [[ -f "$PWD_NOW/$src" ]]; then
+            dst="$PWD_NOW/_cover.jpg"
+            if [[ "$src" == *.png || "$src" == *.PNG ]]; then
+                dst="$PWD_NOW/_cover.png"
+            fi
+            mv -- "$PWD_NOW/$src" "$dst"
+            print_center "${COL_TEXT}renamed ${src} → $(basename "$dst")${NORM}"
+            COVER_FILE="$dst"
+            return 0
+        fi
+    done
+    # already _cover.png
+    if [[ -f "$PWD_NOW/_cover.png" ]]; then
+        COVER_FILE="$PWD_NOW/_cover.png"
+        print_center "${COL_OK}cover already _cover.png${NORM}"
+        return 0
+    fi
+    print_center "${COL_WARN}no cover file found (add _cover.jpg)${NORM}"
+    return 1
+}
+
+fix_set_icon() {
+    local cover=${1:-}
+    if ! $HAS_FILEICON; then
+        print_center "${COL_GREY}fileicon not installed — skip icon${NORM}"
+        return 1
+    fi
+    if [[ -z "$cover" || ! -f "$cover" ]]; then
+        print_center "${COL_WARN}no cover to set as icon${NORM}"
+        return 1
+    fi
+    if fileicon set "$PWD_NOW" "$cover" >/dev/null 2>&1; then
+        print_center "${COL_OK}folder icon set from $(basename "$cover")${NORM}"
+        return 0
+    fi
+    print_center "${COL_WARN}could not set folder icon${NORM}"
+    return 1
+}
+
+fix_create_metadata() {
+    if ! $HAS_FFPROBE; then
+        print_center "${COL_WARN}ffprobe not installed — cannot build metadata${NORM}"
+        return 1
+    fi
+    local f ext base count=0
+    : > "$META_FILE"
+    {
+        printf 'METADATA for %s\n' "$PWD_NOW"
+        printf 'generated: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf 'tool: folda %s\n' "$VERSION"
+    } >> "$META_FILE"
+
+    shopt -s nullglob
+    for f in "$PWD_NOW"/*; do
+        [[ -f "$f" ]] || continue
+        ext=$(printf '%s' "${f##*.}" | tr '[:upper:]' '[:lower:]')
+        case "$ext" in
+            wav|mp3|flac|aif|aiff|m4a|ogg)
+                base=$(basename "$f")
+                base=${base%.*}
+                {
+                    printf '\n\nMETADATA _ %s _ %s\n' "${ext^^}" "$base"
+                    ffprobe -hide_banner -i "$f" 2>&1
+                } >> "$META_FILE"
+                ((count++)) || true
+                ;;
+        esac
+    done
+    shopt -u nullglob
+
+    if (( count == 0 )); then
+        print_center "${COL_WARN}no audio files to probe${NORM}"
+        return 1
+    fi
+    print_center "${COL_OK}wrote _metadata.txt (${count} file(s))${NORM}"
+    return 0
+}
+
+fix_rename_from_metadata() {
+    local suggested parent newpath
+    suggested=$(suggest_release_name || true)
+    if [[ -z "$suggested" ]]; then
+        print_center "${COL_GREY}not enough metadata to rename folder${NORM}"
+        return 1
+    fi
+    if [[ "$BASE" == "$suggested" ]]; then
+        print_center "${COL_OK}folder name already matches metadata${NORM}"
+        return 0
+    fi
+    parent=$(dirname "$PWD_NOW")
+    newpath="$parent/$suggested"
+    if [[ -e "$newpath" ]]; then
+        print_center "${COL_WARN}cannot rename — target exists: $suggested${NORM}"
+        return 1
+    fi
+    print_center "${COL_TEXT}renaming → ${COL_HI_B}${suggested}${NORM}"
+    mv -- "$PWD_NOW" "$newpath"
+    cd "$newpath" || die "cd failed after rename"
+    PWD_NOW=$(pwd -P 2>/dev/null || pwd)
+    BASE=$(basename "$PWD_NOW")
+    META_FILE="$PWD_NOW/_metadata.txt"
+    COVER_FILE="$PWD_NOW/_cover.jpg"
+    print_center "${COL_OK}now in: $PWD_NOW${NORM}"
+    return 0
+}
+
+cmd_fix() {
+    detect_library_context
+    local ftype
+    ftype=$(detect_folder_type)
+
+    print_border "=" "$COL_BORDER"
+    printf '\n'
+    print_title "FOLDA FIX" "$COL_HI_Y"
+    print_center "${COL_GREY}${PWD_NOW}${NORM}"
+    print_center "${COL_TEXT}type: ${COL_HI_B}${ftype}${NORM}"
+    printf '\n'
+
+    # 1) cover name
+    print_hline "--- cover ---"
+    fix_cover_name || true
+    check_cover
+
+    # 2) metadata
+    print_hline "--- metadata ---"
+    check_metadata
+    if [[ $META_STATUS == yes ]]; then
+        print_center "${COL_OK}metadata file exists${NORM}"
+    else
+        fix_create_metadata || true
+    fi
+
+    # 3) rename from metadata (release-like folders with audio)
+    if [[ $ftype == audio || $ftype == empty ]]; then
+        print_hline "--- folder name ---"
+        check_metadata
+        if [[ $META_STATUS == yes ]]; then
+            fix_rename_from_metadata || true
+        fi
+    fi
+
+    # 4) icon
+    print_hline "--- icon ---"
+    check_cover
+    if [[ $COVER_STATUS == yes && -n "$COVER_PATH" ]]; then
+        fix_set_icon "$COVER_PATH" || true
+    else
+        print_center "${COL_GREY}skip icon (no cover)${NORM}"
+    fi
+
+    printf '\n'
+    print_center "${COL_OK}fix complete${NORM}"
+    print_center "${COL_GREY}run folda again for status${NORM}"
+    printf '\n'
+    print_border "=" "$COL_BORDER"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+    case "${1:-}" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -v|--version)
+            printf 'folda version %s\n' "$VERSION"
+            printf '  texta: %s\n' "$TEXTA"
+            [[ -n "$STYLA" ]] && printf '  styla: %s\n' "$STYLA"
+            $HAS_FILEICON && printf '  fileicon: yes\n' || printf '  fileicon: no\n'
+            $HAS_FFPROBE && printf '  ffprobe: yes\n' || printf '  ffprobe: no\n'
+            exit 0
+            ;;
+        fix)
+            cmd_fix
+            ;;
+        ""|status)
+            cmd_status
+            ;;
+        *)
+            die "Unknown command '${1}'. Try: folda --help"
+            ;;
+    esac
+
+    if [[ -t 1 ]]; then
+        tput sgr0 2>/dev/null || true
+    fi
+}
+
+main "$@"
