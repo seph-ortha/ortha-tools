@@ -8,18 +8,19 @@
 # Title:            texta
 # Author:           Seph Ortha
 # Date Created:     11 October 2022
-# Last Modified:    2026-07-11 — bulletproof rewrite
+# Last Modified:    2026-07-13 — bare `texta` colourful demo / title card
 #
 # Description
 #   Writes text (plain, colored, or with unicode characters)
 #   to the terminal or in scripts with options for justification
 #   and padding.
+#   Run with no arguments for a colourful program demo.
 #
-# Version: 2.0.0
+# Version: 2.1.0
 #
 set -u
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 
 # ---------------------------------------------------------------------------
 # Locale (UTF-8 when available; never spam warnings unless -debug)
@@ -141,16 +142,16 @@ emit_newlines() {
 }
 
 usage() {
-    cat <<'EOF'
+    cat <<EOF
      __            __
     / /____  _  __/ /_____ _
-   / __/ _ \| |/_/ __/ __ `/
+   / __/ _ \\| |/_/ __/ __ \`/
   / /_/  __/>  </ /_/ /_/ /
-  \__/\___/_/|_|\__/\__,_/
+  \\__/\\___/_/|_|\\__/\\__,_/
 
 Title:            texta
 Author:           Seph Ortha
-Version:          2.0.0
+Version:          ${VERSION}
 
 Description
   Writes text (plain, colored, or with unicode characters)
@@ -158,6 +159,7 @@ Description
   and padding.
 
 Usage:
+  texta                         Colourful demo / program title card
   texta <mode> [args...] [options...]
 
 Modes (current API):
@@ -182,10 +184,150 @@ Options:
   -v, --version  Version
 
 Notes:
+  - bare \`texta\` (no args) runs the showcase demo
   - title mode requires figlet
-  - Color may be raw ANSI (e.g. $'\033[31m') or tput-style (setaf 1, bold)
+  - Color may be raw ANSI (e.g. \$'\\033[31m') or tput-style (setaf 1, bold)
   - Strings that do not fit are clamped (padding floored at 0); use -debug to see warnings
 EOF
+}
+
+# ---------------------------------------------------------------------------
+# No-args demo — colourful title card showing every mode
+# ---------------------------------------------------------------------------
+_texta_demo_fg() {
+    # Prefer 256-colour setaf when terminal supports it
+    if [[ -t 1 ]] || [[ -n "${TEXTA_FORCE_COLOR:-}" ]]; then
+        tput setaf "$1" 2>/dev/null || printf '\033[38;5;%sm' "$1"
+    fi
+}
+
+_texta_demo_bold() {
+    if [[ -t 1 ]] || [[ -n "${TEXTA_FORCE_COLOR:-}" ]]; then
+        tput bold 2>/dev/null || printf '\033[1m'
+    fi
+}
+
+show_demo() {
+    local n=$color_norm
+    local bold c_mag c_cya c_blu c_yel c_grn c_red c_org c_pnk c_wht c_gry c_aqa
+    local save_nl=$newline_count
+
+    _texta_init_width
+    newline_count=1
+    inline_flag=false
+
+    bold=$(_texta_demo_bold)
+    c_mag=$(_texta_demo_fg 213)   # hot pink / magenta
+    c_pnk=$(_texta_demo_fg 205)
+    c_cya=$(_texta_demo_fg 51)    # bright cyan
+    c_aqa=$(_texta_demo_fg 87)
+    c_blu=$(_texta_demo_fg 39)
+    c_yel=$(_texta_demo_fg 227)
+    c_grn=$(_texta_demo_fg 82)
+    c_red=$(_texta_demo_fg 196)
+    c_org=$(_texta_demo_fg 208)
+    c_wht=$(_texta_demo_fg 255)
+    c_gry=$(_texta_demo_fg 245)
+
+    printf '\n'
+
+    # ── Top border ──────────────────────────────────────────────────────
+    mode_repeat full "═" "$c_cya"
+
+    # ── Program title (figlet when available) ───────────────────────────
+    if $has_figlet; then
+        local demo_font=""
+        local f
+        for f in slant standard big small; do
+            if figlet -f "$f" "x" >/dev/null 2>&1; then
+                demo_font=$f
+                break
+            fi
+        done
+        if [[ -n "$demo_font" ]]; then
+            mode_title "$demo_font" "texta" -centre full "$c_mag"
+        else
+            mode_center full "${bold}${c_mag}T E X T A${n}"
+        fi
+    else
+        # Hand-drawn card (same as header art), coloured
+        mode_center full "${c_mag}     __            __${n}"
+        mode_center full "${c_pnk}    / /____  _  __/ /_____ _${n}"
+        mode_center full "${c_cya}   / __/ _ \\| |/_/ __/ __ \`/${n}"
+        mode_center full "${c_blu}  / /_/  __/>  </ /_/ /_/ /${n}"
+        mode_center full "${c_aqa}  \\__/\\___/_/|_|\\__/\\__,_/${n}"
+    fi
+
+    mode_repeat full "═" "$c_cya"
+
+    # ── Tagline / identity ──────────────────────────────────────────────
+    mode_center full "${bold}${c_wht}terminal text layout toolkit${n}"
+    mode_center full "${c_gry}v${VERSION}  ·  by Seph Ortha${n}"
+    mode_edges "${c_mag}◆${n}" "${c_mag}◆${n}" "${c_gry} left · right · center · edges · repeat · title ${n}"
+
+    mode_repeat full "─" "$c_blu"
+    mode_center full "${bold}${c_yel}◆  showcase  ◆${n}"
+    mode_repeat full "─" "$c_blu"
+
+    # ── center ──────────────────────────────────────────────────────────
+    mode_center full "${c_cya}center${n}  ${c_gry}→${n}  ${c_wht}texta center full \"hello\"${n}"
+    mode_center full "${bold}${c_grn}hello from the middle of the terminal${n}"
+
+    # ── left / right ────────────────────────────────────────────────────
+    mode_center full "${c_cya}left / right${n}  ${c_gry}→${n}  ${c_wht}texta left 4 … · texta right 2 …${n}"
+    mode_left_right left 4 "${c_org}◀ left-padded line${n}"
+    mode_left_right right 2 "${c_red}right-padded line ▶${n}"
+
+    # ── edges ───────────────────────────────────────────────────────────
+    mode_center full "${c_cya}edges${n}  ${c_gry}→${n}  ${c_wht}texta edges \"「\" \"」\" \" content \"${n}"
+    mode_edges "${c_mag}「${n}" "${c_mag}」${n}" " ${c_wht}content held between two edges${n} "
+    mode_edges "${c_cya}│${n}" "${c_cya}│${n}" " ${c_gry}rails · status · labels${n} "
+
+    # ── repeat ──────────────────────────────────────────────────────────
+    mode_center full "${c_cya}repeat${n}  ${c_gry}→${n}  ${c_wht}texta repeat full \"─\" color${n}"
+    mode_repeat full "─" "$c_red"
+    mode_repeat full "·" "$c_yel"
+    mode_repeat full "═" "$c_grn"
+    mode_center full "${c_pnk}◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆${n}"
+
+    # ── title ───────────────────────────────────────────────────────────
+    if $has_figlet; then
+        mode_center full "${c_cya}title${n}  ${c_gry}→${n}  ${c_wht}texta title slant \"demo\" -centre full color${n}"
+        local demo_font2=""
+        local f2
+        for f2 in slant standard big small; do
+            if figlet -f "$f2" "x" >/dev/null 2>&1; then
+                demo_font2=$f2
+                break
+            fi
+        done
+        if [[ -n "$demo_font2" ]]; then
+            mode_title "$demo_font2" "demo" -centre full "$c_org"
+        else
+            mode_center full "${bold}${c_org}D E M O${n}"
+        fi
+    else
+        mode_center full "${c_cya}title${n}  ${c_gry}(install figlet for block titles)${n}"
+        mode_center full "${bold}${c_org}D E M O${n}"
+    fi
+
+    mode_repeat full "─" "$c_blu"
+
+    # ── Quick recipes ───────────────────────────────────────────────────
+    mode_center full "${bold}${c_yel}quick start${n}"
+    mode_left_right left 2 "${c_gry}texta center full \"Hello\"${n}"
+    mode_left_right left 2 "${c_gry}texta edges \"◆\" \"◆\" \" status \"${n}"
+    mode_left_right left 2 "${c_gry}texta repeat full \"─\" \"setaf 39\"${n}"
+    mode_left_right left 2 "${c_gry}texta title slant \"My App\" -centre full \"setaf 213\"${n}"
+    mode_left_right left 2 "${c_gry}texta -h${n}     ${c_wht}full help${n}"
+
+    mode_repeat full "═" "$c_cya"
+    mode_center full "${c_gry}texta ${VERSION}  ·  modes work alone or inside your scripts${n}"
+    mode_edges "${c_mag}◆${n}" "${c_mag}◆${n}" " ${c_pnk}have fun laying out text${n} "
+    mode_repeat full "═" "$c_cya"
+    printf '\n'
+
+    newline_count=$save_nl
 }
 
 # ---------------------------------------------------------------------------
@@ -588,8 +730,8 @@ mode_title() {
 # ---------------------------------------------------------------------------
 main() {
     if [[ $# -eq 0 ]]; then
-        usage
-        exit 1
+        show_demo
+        exit 0
     fi
 
     case "${1:-}" in
@@ -599,6 +741,10 @@ main() {
             ;;
         -v|--version)
             printf 'texta version %s\n' "$VERSION"
+            exit 0
+            ;;
+        demo|--demo)
+            show_demo
             exit 0
             ;;
     esac

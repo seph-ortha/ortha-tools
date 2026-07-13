@@ -4,7 +4,7 @@ Terminal CLI suite by **Seph Ortha** — layout, styling, media folders, file re
 
 | Tool | Version | What it does |
 |------|---------|--------------|
-| **texta** | 2.0.0 | Terminal text layout: left / right / center / edges / repeat / figlet titles |
+| **texta** | 2.1.0 | Terminal text layout: left / right / center / edges / repeat / figlet titles (bare `texta` = demo) |
 | **styla** | 2.0.0 | Higher-level styling on top of texta: titles, borders, spacing |
 | **folda** | 2.0.0 | Media folder status & fix (covers, metadata, naming conventions) |
 | **reada** | 2.1.0 | Pretty file reader, grep, line ranges, info |
