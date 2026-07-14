@@ -8,7 +8,7 @@
 # Title:            texta
 # Author:           Seph Ortha
 # Date Created:     11 October 2022
-# Last Modified:    2026-07-13 — bare `texta` colourful demo / title card
+# Last Modified:    2026-07-14 — fix edges width: count trailing spaces; robust COLUMNS
 #
 # Description
 #   Writes text (plain, colored, or with unicode characters)
@@ -16,11 +16,11 @@
 #   and padding.
 #   Run with no arguments for a colourful program demo.
 #
-# Version: 2.1.0
+# Version: 2.1.1
 #
 set -u
 
-VERSION="2.1.0"
+VERSION="2.1.1"
 
 # ---------------------------------------------------------------------------
 # Locale (UTF-8 when available; never spam warnings unless -debug)
@@ -53,12 +53,21 @@ mode=""
 
 _texta_init_width() {
     local w
-    w=${COLUMNS:-}
+    # Prefer live terminal size over a possibly-stale COLUMNS when we can
+    # query a real tty (stdout, then stderr). Fall back to COLUMNS, then 80.
+    w=""
+    if [[ -t 1 ]]; then
+        w=$(tput cols 2>/dev/null || true)
+    elif [[ -t 2 ]]; then
+        # stdout may be piped; stderr is often still the terminal
+        w=$(tput cols 2>/dev/null || true)
+    fi
     if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
-        # Avoid hanging tput when stdout is not a tty
-        if [[ -t 1 ]]; then
-            w=$(tput cols 2>/dev/null || true)
-        fi
+        w=${COLUMNS:-}
+    fi
+    if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
+        # Last resort: tput without requiring our fds to be ttys
+        w=$(tput cols 2>/dev/null || true)
     fi
     if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ || "$w" -le 0 ]]; then
         w=80
@@ -91,23 +100,25 @@ strip_ansi() {
     printf '%s' "$input" | sed -E $'s/\x1B\\[[0-9;?]*[a-zA-Z]//g; s/\x1B\\][^\a\x1B]*(\a|\x1B\\\\)//g; s/\x1B[()][AB012]//g'
 }
 
-# Visible column width (Unicode-aware, no external interpreter required)
+# Visible column width (Unicode-aware, no external interpreter required).
+# Leading and trailing spaces count — callers that want rtrim (e.g. figlet
+# title mode) must strip before calling. Stripping here broke edges: middle
+# strings like " label " undercounted width so the right rail wrapped.
 display_width() {
     local input=$1
-    local clean trimmed width
+    local clean width
 
     clean=$(strip_ansi "$input")
-    trimmed=$(printf '%s' "$clean" | sed 's/[[:space:]]*$//')
 
     # Character count (UTF-8 locale → code points; good enough for Latin/emoji-light UI)
-    width=$(printf '%s' "$trimmed" | wc -m 2>/dev/null | tr_c -d '[:space:]')
+    width=$(printf '%s' "$clean" | wc -m 2>/dev/null | tr_c -d '[:space:]')
     if [[ -z "$width" || ! "$width" =~ ^[0-9]+$ ]]; then
-        width=$(printf '%s' "$trimmed" | wc -c 2>/dev/null | tr_c -d '[:space:]')
+        width=$(printf '%s' "$clean" | wc -c 2>/dev/null | tr_c -d '[:space:]')
     fi
     if [[ -z "$width" || ! "$width" =~ ^[0-9]+$ ]]; then
         width=0
     fi
-    debug "display_width='$trimmed' → $width"
+    debug "display_width='$clean' → $width"
     printf '%s' "$width"
 }
 
@@ -592,7 +603,7 @@ mode_edges() {
     local middle_input=$3
     local middle_lines middle_string
     local left_width middle_width right_width total_available_space
-    local left_padding right_padding half_middle_width half_remaining_space
+    local left_padding right_padding
 
     [[ -n "$left_string" && -n "$right_string" && -n "$middle_input" ]] \
         || die "edges requires left_string, right_string, and middle_input."
@@ -617,13 +628,13 @@ mode_edges() {
             left_padding=0
             right_padding=0
         else
-            half_middle_width=$((middle_width / 2))
-            half_remaining_space=$((total_available_space / 2))
-            left_padding=$((half_remaining_space - half_middle_width))
+            # Centre middle in the gap between left and right rails
+            left_padding=$(( (total_available_space - middle_width) / 2 ))
             (( left_padding < 0 )) && left_padding=0
             right_padding=$((total_available_space - left_padding - middle_width))
             (( right_padding < 0 )) && right_padding=0
         fi
+        debug "edges: width=$screen_width L=$left_width M=$middle_width R=$right_width padL=$left_padding padR=$right_padding"
         if $first; then
             first=false
         else
