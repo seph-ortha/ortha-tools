@@ -8,7 +8,7 @@
 # Title:            texta
 # Author:           Seph Ortha
 # Date Created:     11 October 2022
-# Last Modified:    2026-07-14 — fix edges width: count trailing spaces; robust COLUMNS
+# Last Modified:    2026-07-14 — demo finale: The Raven poetry showcase
 #
 # Description
 #   Writes text (plain, colored, or with unicode characters)
@@ -16,11 +16,11 @@
 #   and padding.
 #   Run with no arguments for a colourful program demo.
 #
-# Version: 2.1.1
+# Version: 2.2.3
 #
 set -u
 
-VERSION="2.1.1"
+VERSION="2.2.3"
 
 # ---------------------------------------------------------------------------
 # Locale (UTF-8 when available; never spam warnings unless -debug)
@@ -178,7 +178,7 @@ Modes (current API):
   right  <padding> <string_or_file>
   center <width>|full <string_or_file>
   repeat <count>|full <char_or_string> [color]
-  edges  <left_string> <right_string> <middle_string_or_file>
+  edges  <left_string> <right_string> <middle_string_or_file> [inset]
   title  <figlet_font> <string_or_file> <-left|-right|-centre> <padding|full> [color]
 
 Legacy API (still supported — used by musicWizard / albumDir / styla):
@@ -197,18 +197,17 @@ Options:
 Notes:
   - bare \`texta\` (no args) runs the showcase demo
   - title mode requires figlet
+  - edges [inset] pulls both rails inward by N columns (0 … content length)
   - Color may be raw ANSI (e.g. \$'\\033[31m') or tput-style (setaf 1, bold)
   - Strings that do not fit are clamped (padding floored at 0); use -debug to see warnings
 EOF
 }
 
 # ---------------------------------------------------------------------------
-# No-args demo — colourful title card showing every mode
-# Colours via tput (setaf 0–7 + bold + sgr0). Modes that take a colour arg
-# receive "setaf N" so resolve_color_arg → tput is the single path.
+# No-args demo — blue / purple / yellow showcase of every mode
+# Palette is 256-colour when the terminal supports it (setaf N > 7).
 # ---------------------------------------------------------------------------
 # Paint a string:  _texta_paint <setaf_n> <text>  [bold=0|1]
-# Uses the same tput path as mode colours (resolve_color_arg).
 _texta_paint() {
     local idx=$1 text=$2 do_bold=${3:-0}
     local out="" reset
@@ -223,9 +222,149 @@ _texta_paint() {
     printf '%s' "${out}${reset}"
 }
 
+# Multi-colour strip: paint each word cycling blue → purple → yellow
+# Optional 3rd arg: starting palette index (for continuous verse colour flow).
+# Sets _TEXTA_CYCLE_I to the next index when not run in a subshell.
+_texta_paint_cycle() {
+    local text=$1 do_bold=${2:-0} start=${3:-${_TEXTA_CYCLE_I:-0}}
+    local -a palette=(39 33 69 99 135 141 177 213 219 221 220 226)
+    local i=$start word out="" reset sep=""
+    local -i n=${#palette[@]}
+    if (( do_bold )); then
+        resolve_color_arg bold
+        out+="${COLOR_OUT}"
+    fi
+    for word in $text; do
+        resolve_color_arg "setaf ${palette[i % n]}"
+        out+="${sep}${COLOR_OUT}${word}"
+        sep=" "
+        ((i++)) || true
+    done
+    resolve_color_arg sgr0
+    reset=${COLOR_OUT:-$'\033[0m'}
+    _TEXTA_CYCLE_I=$i
+    printf '%s' "${out}${reset}"
+}
+
+# Left-aligned verse line with continuous colour flow (no subshell — keeps index)
+_texta_verse_left() {
+    local text=$1
+    local pad=${2:-2}
+    local painted="" word out="" reset sep="" i
+    local -a palette=(39 33 69 99 135 141 177 213 219 221 220 226)
+    local -i n=${#palette[@]}
+    i=${_TEXTA_CYCLE_I:-0}
+    for word in $text; do
+        resolve_color_arg "setaf ${palette[i % n]}"
+        out+="${sep}${COLOR_OUT}${word}"
+        sep=" "
+        ((i++)) || true
+    done
+    resolve_color_arg sgr0
+    reset=${COLOR_OUT:-$'\033[0m'}
+    _TEXTA_CYCLE_I=$i
+    painted="${out}${reset}"
+    mode_left_right left "$pad" "$painted"
+}
+
+# Paint with underline (smul) + setaf
+_texta_paint_ul() {
+    local idx=$1 text=$2
+    local out="" reset
+    resolve_color_arg smul
+    out+="${COLOR_OUT}"
+    resolve_color_arg "setaf $idx"
+    out+="${COLOR_OUT}${text}"
+    resolve_color_arg sgr0
+    reset=${COLOR_OUT:-$'\033[0m'}
+    printf '%s' "${out}${reset}"
+}
+
+# Paint using a raw ANSI sequence (demo of caller-supplied colour)
+_texta_paint_raw() {
+    local ansi=$1 text=$2
+    printf '%s%s%s' "$ansi" "$text" "$color_norm"
+}
+
+# Build a gradient bar of solid blocks spanning the terminal width
+_texta_gradient_bar() {
+    local -a colors=("$@")
+    local n=${#colors[@]}
+    local i c j block_w rem bar="" reset chunk
+    (( n > 0 )) || return 0
+    _texta_init_width
+    block_w=$(( screen_width / n ))
+    (( block_w < 1 )) && block_w=1
+    rem=$(( screen_width - block_w * n ))
+    for ((i = 0; i < n; i++)); do
+        c=${colors[i]}
+        resolve_color_arg "setaf $c"
+        chunk=$COLOR_OUT
+        local w=$block_w
+        (( i == n - 1 )) && w=$((block_w + rem))
+        for ((j = 0; j < w; j++)); do
+            chunk+="█"
+        done
+        bar+="$chunk"
+    done
+    resolve_color_arg sgr0
+    reset=${COLOR_OUT:-$'\033[0m'}
+    mode_center full "${bar}${reset}"
+}
+
+# Swatch row: label + coloured samples
+_texta_swatch_row() {
+    local label=$1
+    shift
+    local sample out="" idx name
+    out="$(_texta_paint 245 "$label")"
+    for sample in "$@"; do
+        # sample is "idx:name" or just idx
+        if [[ "$sample" == *:* ]]; then
+            idx=${sample%%:*}
+            name=${sample#*:}
+        else
+            idx=$sample
+            name=$sample
+        fi
+        out+=" $(_texta_paint "$idx" "██ ${name}" 1)"
+    done
+    mode_center full "$out"
+}
+
+# First available figlet font from a candidate list (prints name or empty)
+_texta_pick_font() {
+    local f
+    for f in "$@"; do
+        if figlet -f "$f" "x" >/dev/null 2>&1; then
+            printf '%s' "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
 show_demo() {
     local save_nl=$newline_count
     local demo_font="" f
+    local font_slant font_small font_big font_std font_doom font_digital font_banner
+    local font_a font_b font_c
+    # Blue / purple / yellow palette (256-colour indices; basic fallbacks work via setaf)
+    local B=39   # bright blue
+    local B2=33  # deep blue
+    local B3=27  # royal blue
+    local P=141  # soft purple
+    local P2=135 # violet
+    local P3=99  # deep purple
+    local Y=220  # gold yellow
+    local Y2=226 # bright yellow
+    local Y3=221 # soft gold
+    local W=255  # bright white
+    # Raw ANSI samples (truecolour-ish / classic)
+    local RAW_BLUE=$'\033[38;2;80;160;255m'
+    local RAW_PURPLE=$'\033[38;2;180;120;255m'
+    local RAW_YELLOW=$'\033[38;2;255;220;60m'
+    local RAW_BOLD_PURPLE=$'\033[1;38;5;141m'
 
     _texta_init_width
     newline_count=1
@@ -233,94 +372,374 @@ show_demo() {
 
     printf '\n'
 
-    # ── Top border (repeat colour via tput "setaf N") ───────────────────
-    mode_repeat full "=" "setaf 6"
+    # ── Top border — layered blue / purple / yellow ─────────────────────
+    mode_repeat full "═" "setaf $B"
+    mode_repeat full "─" "setaf $P"
+    mode_repeat full "·" "setaf $Y"
+
+    # Resolve a pool of fonts once (graceful if only a few are installed)
+    if $has_figlet; then
+        font_slant=$(_texta_pick_font slant) || font_slant=""
+        font_small=$(_texta_pick_font small) || font_small=""
+        font_big=$(_texta_pick_font big) || font_big=""
+        font_std=$(_texta_pick_font standard) || font_std=""
+        font_doom=$(_texta_pick_font doom) || font_doom=""
+        font_digital=$(_texta_pick_font digital) || font_digital=""
+        font_banner=$(_texta_pick_font banner) || font_banner=""
+        demo_font=${font_slant:-${font_std:-${font_big:-${font_small:-}}}}
+    fi
 
     # ── Program title (figlet when available) ───────────────────────────
-    if $has_figlet; then
-        for f in slant standard big small; do
-            if figlet -f "$f" "x" >/dev/null 2>&1; then
-                demo_font=$f
-                break
-            fi
-        done
-        if [[ -n "$demo_font" ]]; then
-            mode_title "$demo_font" "texta" -centre full "setaf 5"
-        else
-            mode_center full "$(_texta_paint 5 "T E X T A" 1)"
-        fi
+    if $has_figlet && [[ -n "$demo_font" ]]; then
+        mode_title "$demo_font" "texta" -centre full "setaf $P"
+    elif $has_figlet; then
+        mode_center full "$(_texta_paint $P "T E X T A" 1)"
     else
-        mode_center full "$(_texta_paint 5 "     __            __")"
-        mode_center full "$(_texta_paint 5 "    / /____  _  __/ /_____ _")"
-        mode_center full "$(_texta_paint 6 "   / __/ _ \\| |/_/ __/ __ \`/")"
-        mode_center full "$(_texta_paint 4 "  / /_/  __/>  </ /_/ /_/ /")"
-        mode_center full "$(_texta_paint 6 "  \\__/\\___/_/|_|\\__/\\__,_/")"
+        mode_center full "$(_texta_paint $B "     __            __")"
+        mode_center full "$(_texta_paint $P "    / /____  _  __/ /_____ _")"
+        mode_center full "$(_texta_paint $P2 "   / __/ _ \\| |/_/ __/ __ \`/")"
+        mode_center full "$(_texta_paint $B2 "  / /_/  __/>  </ /_/ /_/ /")"
+        mode_center full "$(_texta_paint $Y "  \\__/\\___/_/|_|\\__/\\__,_/")"
     fi
 
-    mode_repeat full "=" "setaf 6"
+    mode_repeat full "·" "setaf $Y"
+    mode_repeat full "─" "setaf $P"
+    mode_repeat full "═" "setaf $B"
 
     # ── Tagline / identity ──────────────────────────────────────────────
-    mode_center full "$(_texta_paint 7 "terminal text layout toolkit" 1)"
-    mode_center full "$(_texta_paint 3 "v${VERSION}  ·  by Seph Ortha")"
+    mode_center full "$(_texta_paint $W "terminal text layout toolkit" 1)"
+    mode_center full "$(_texta_paint $Y "v${VERSION}")$(_texta_paint $P "  ·  ")$(_texta_paint $B "by Seph Ortha")"
 
-    # edges: plain markers (width-safe) + painted middle only
-    mode_edges "<<" ">>" " $(_texta_paint 7 "left · right · center · edges · repeat · title") "
+    mode_edges \
+        "$(_texta_paint $B "<<")" \
+        "$(_texta_paint $Y ">>")" \
+        " $(_texta_paint_cycle "left · right · center · edges · repeat · title" 1) "
 
-    mode_repeat full "-" "setaf 4"
-    mode_center full "$(_texta_paint 3 "◆  showcase  ◆" 1)"
-    mode_repeat full "-" "setaf 4"
+    mode_repeat full "━" "setaf $P2"
+    mode_center full "$(_texta_paint $Y "◆") $(_texta_paint $P " showcase " 1)$(_texta_paint $Y "◆")"
+    mode_repeat full "━" "setaf $B2"
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Colour capabilities — texta accepts tput names, 256-colour, raw ANSI
+    # ═══════════════════════════════════════════════════════════════════
+    mode_center full "$(_texta_paint $Y "colour" 1)  $(_texta_paint $P "→  setaf · setab · bold · smul · raw ANSI · 256")"
+    mode_center full "$(_texta_paint 245 "pass colour to") $(_texta_paint $B "repeat")$(_texta_paint 245 "/")$(_texta_paint $P "title") $(_texta_paint 245 "or embed escapes in any string")"
+
+    # Full-width blue → purple → yellow gradient via setaf 256
+    mode_center full "$(_texta_paint $B "256-colour gradient" 1)  $(_texta_paint 245 "setaf 27…226")"
+    _texta_gradient_bar \
+        27 33 39 45 69 99 105 135 141 147 177 183 213 219 221 220 226 228
+
+    # Basic 8-colour setaf (portable)
+    mode_center full "$(_texta_paint $P "basic setaf 0–7" 1)  $(_texta_paint 245 "texta repeat full \"─\" \"setaf 4\"")"
+    _texta_swatch_row "setaf" \
+        "0:blk" "1:red" "2:grn" "3:ylw" "4:blu" "5:mag" "6:cyn" "7:wht"
+
+    # Theme palette chips
+    mode_center full "$(_texta_paint $Y "theme palette" 1)  $(_texta_paint 245 "blue · purple · yellow")"
+    _texta_swatch_row "256 " \
+        "${B3}:27" "${B2}:33" "${B}:39" "${P3}:99" "${P2}:135" "${P}:141" "${Y3}:221" "${Y}:220" "${Y2}:226"
+
+    # Styles: bold / underline / mixed
+    mode_center full "$(_texta_paint $B "styles" 1)  $(_texta_paint 245 "bold · smul · combine with setaf")"
+    mode_center full \
+        "$(_texta_paint $B "normal blue")   $(_texta_paint $B "bold blue" 1)   $(_texta_paint_ul $P "underlined purple")   $(_texta_paint $Y "bold gold" 1)"
+
+    # Raw ANSI (truecolor + 256) embedded in layout strings
+    mode_center full "$(_texta_paint $P "raw ANSI" 1)  $(_texta_paint 245 "\$'\\033[38;2;R;G;Bm'  or  \$'\\033[38;5;Nm'")"
+    mode_center full \
+        "$(_texta_paint_raw "$RAW_BLUE" "truecolor blue")  $(_texta_paint_raw "$RAW_PURPLE" "truecolor purple")  $(_texta_paint_raw "$RAW_YELLOW" "truecolor yellow")"
+    mode_center full \
+        "$(_texta_paint_raw "$RAW_BOLD_PURPLE" "raw bold+setaf 141")  $(_texta_paint 245 "— width math still ignores escapes")"
+
+    # Colour on modes that take a colour arg
+    mode_center full "$(_texta_paint $Y "colour args on modes" 1)"
+    mode_center full "$(_texta_paint 245 "texta repeat full \"═\" \"setaf $B\"")"
+    mode_repeat full "═" "setaf $B"
+    mode_center full "$(_texta_paint 245 "texta repeat full \"─\" \"setaf $P\"")"
+    mode_repeat full "─" "setaf $P"
+    mode_center full "$(_texta_paint 245 "texta repeat full \"·\" \"setaf $Y\"")"
+    mode_repeat full "·" "setaf $Y"
+    mode_center full "$(_texta_paint 245 "texta repeat full \"█\" \"setaf $P2\"")"
+    mode_repeat full "█" "setaf $P2"
+
+    # Coloured rails + multi-tone middle (embed paint in edges/center/left)
+    mode_center full "$(_texta_paint $B "embed colour in content" 1)  $(_texta_paint 245 "center / left / right / edges")"
+    mode_center full "$(_texta_paint $B "blue") $(_texta_paint $P "purple") $(_texta_paint $Y "yellow") $(_texta_paint $W "— mixed in one line" 1)"
+    mode_left_right left 4 "$(_texta_paint $B "◀") $(_texta_paint $P "status") $(_texta_paint 245 ":") $(_texta_paint $Y "ok")"
+    mode_edges \
+        "$(_texta_paint $B "│")" \
+        "$(_texta_paint $Y "│")" \
+        " $(_texta_paint $B "L")$(_texta_paint 245 "·")$(_texta_paint $P "C")$(_texta_paint 245 "·")$(_texta_paint $Y "R") $(_texta_paint $W "painted rails + middle") "
+
+    mode_repeat full "━" "setaf $P3"
 
     # ── center ──────────────────────────────────────────────────────────
-    mode_center full "$(_texta_paint 6 "center")  $(_texta_paint 7 "→  texta center full \"hello\"")"
-    mode_center full "$(_texta_paint 2 "hello from the middle of the terminal" 1)"
+    mode_center full "$(_texta_paint $B "center" 1)  $(_texta_paint $P "→  texta center full \"hello\"")"
+    mode_center full "$(_texta_paint $Y "hello from the middle of the terminal" 1)"
 
     # ── left / right ────────────────────────────────────────────────────
-    mode_center full "$(_texta_paint 6 "left / right")  $(_texta_paint 7 "→  texta left 4 … · texta right 2 …")"
-    mode_left_right left 4 "$(_texta_paint 3 "◀ left-padded line")"
-    mode_left_right right 2 "$(_texta_paint 1 "right-padded line ▶")"
+    mode_center full "$(_texta_paint $P "left / right" 1)  $(_texta_paint $B "→  texta left 4 … · texta right 2 …")"
+    mode_left_right left 4 "$(_texta_paint $B "◀") $(_texta_paint $Y "left-padded line")"
+    mode_left_right right 2 "$(_texta_paint $Y "right-padded line") $(_texta_paint $P "▶")"
 
-    # ── edges ───────────────────────────────────────────────────────────
-    # Classic form: left_string | right_string | middle  → markers on the
-    # true terminal edges, middle centred in the remaining gap.
-    mode_center full "$(_texta_paint 6 "edges")  $(_texta_paint 7 "→  texta edges \"<<\" \">>\" \" middle \"")"
-    mode_edges "<<" ">>" " $(_texta_paint 5 "content held between two edges") "
-    mode_edges "[[" "]]" " $(_texta_paint 3 "framed label") "
-    mode_edges "|" "|" " $(_texta_paint 7 "rails · status · labels") "
-    mode_edges "◆" "◆" " $(_texta_paint 6 "diamond ends") "
+    # ── edges (classic + inset) ─────────────────────────────────────────
+    mode_center full "$(_texta_paint $Y "edges" 1)  $(_texta_paint $P "→  texta edges \"<<\" \">>\" \" middle \" [inset]")"
+    mode_edges \
+        "$(_texta_paint $B "<<")" \
+        "$(_texta_paint $B ">>")" \
+        " $(_texta_paint $P "content held between two edges") "
+    mode_edges \
+        "$(_texta_paint $P "[[")" \
+        "$(_texta_paint $P "]]")" \
+        " $(_texta_paint $Y "framed label") "
+    mode_edges \
+        "$(_texta_paint $Y "│")" \
+        "$(_texta_paint $Y "│")" \
+        " $(_texta_paint $B "rails · status · labels") "
+    mode_edges \
+        "$(_texta_paint $P "◆")" \
+        "$(_texta_paint $Y "◆")" \
+        " $(_texta_paint $P2 "diamond ends") "
+
+    # Inset: rails walk inward (0 … content length)
+    mode_center full "$(_texta_paint $B "edges inset" 1)  $(_texta_paint $P "→  texta edges \"│\" \"│\" \" content \" N")"
+    mode_edges "$(_texta_paint $B "│")" "$(_texta_paint $Y "│")" " $(_texta_paint $W "inset demo") " 0
+    mode_edges "$(_texta_paint $B "│")" "$(_texta_paint $Y "│")" " $(_texta_paint $W "inset demo") " 2
+    mode_edges "$(_texta_paint $B "│")" "$(_texta_paint $Y "│")" " $(_texta_paint $W "inset demo") " 4
+    mode_edges "$(_texta_paint $B "│")" "$(_texta_paint $Y "│")" " $(_texta_paint $W "inset demo") " 8
+    mode_edges "$(_texta_paint $B "│")" "$(_texta_paint $Y "│")" " $(_texta_paint $W "inset demo") " 11
 
     # ── repeat ──────────────────────────────────────────────────────────
-    mode_center full "$(_texta_paint 6 "repeat")  $(_texta_paint 7 "→  texta repeat full \"-\" \"setaf 1\"")"
-    mode_repeat full "-" "setaf 1"
-    mode_repeat full "." "setaf 3"
-    mode_repeat full "=" "setaf 2"
-    mode_center full "$(_texta_paint 5 "◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆")"
+    mode_center full "$(_texta_paint $P "repeat" 1)  $(_texta_paint $Y "→  texta repeat full \"─\" \"setaf $B\"")"
+    mode_repeat full "─" "setaf $B"
+    mode_repeat full "·" "setaf $P"
+    mode_repeat full "═" "setaf $Y"
+    mode_center full "$(_texta_paint $B "◆") $(_texta_paint $P "◆") $(_texta_paint $Y "◆") $(_texta_paint $B "◆") $(_texta_paint $P "◆") $(_texta_paint $Y "◆") $(_texta_paint $B "◆") $(_texta_paint $P "◆") $(_texta_paint $Y "◆")"
 
-    # ── title ───────────────────────────────────────────────────────────
+    # ── title (figlet) — fonts · alignment · padding · colour ───────────
+    mode_center full "$(_texta_paint $Y "title" 1)  $(_texta_paint $P "→  texta title <font> <text> <-left|-right|-centre> <pad|full> [color]")"
+
     if $has_figlet && [[ -n "$demo_font" ]]; then
-        mode_center full "$(_texta_paint 6 "title")  $(_texta_paint 7 "→  texta title ${demo_font} \"demo\" -centre full \"setaf 3\"")"
-        mode_title "$demo_font" "demo" -centre full "setaf 3"
+        # Syntax reminder
+        mode_center full "$(_texta_paint 245 "figlet required · fonts via: figlet -I2 · colour: setaf N or raw ANSI")"
+
+        # ── Alignments ────────────────────────────────────────────────
+        mode_center full "$(_texta_paint $B "alignment" 1)  $(_texta_paint 245 "-centre full · -left N · -right N")"
+
+        mode_center full "$(_texta_paint $Y "-centre full" 1)  $(_texta_paint 245 "texta title ${demo_font} \"go\" -centre full \"setaf $Y\"")"
+        mode_title "$demo_font" "go" -centre full "setaf $Y"
+
+        mode_center full "$(_texta_paint $B "-left 2" 1)  $(_texta_paint 245 "texta title ${demo_font} \"L\" -left 2 \"setaf $B\"")"
+        mode_title "$demo_font" "L" -left 2 "setaf $B"
+
+        mode_center full "$(_texta_paint $P "-right 2" 1)  $(_texta_paint 245 "texta title ${demo_font} \"R\" -right 2 \"setaf $P\"")"
+        mode_title "$demo_font" "R" -right 2 "setaf $P"
+
+        # Side-by-side feel: left-padded then right-padded short labels
+        mode_center full "$(_texta_paint $Y "padding" 1)  $(_texta_paint 245 "same font, different -left pad")"
+        mode_title "${font_small:-$demo_font}" "pad" -left 0 "setaf $B"
+        mode_title "${font_small:-$demo_font}" "pad" -left 4 "setaf $P"
+        mode_title "${font_small:-$demo_font}" "pad" -left 10 "setaf $Y"
+
+        # ── Fonts ─────────────────────────────────────────────────────
+        mode_center full "$(_texta_paint $P "fonts" 1)  $(_texta_paint 245 "pick any installed figlet face")"
+        font_a=${font_slant:-$demo_font}
+        font_b=${font_small:-${font_std:-$demo_font}}
+        font_c=${font_doom:-${font_big:-${font_digital:-$demo_font}}}
+
+        mode_center full "$(_texta_paint $B "font: ${font_a}" 1)"
+        mode_title "$font_a" "slant" -centre full "setaf $B"
+
+        if [[ -n "$font_small" && "$font_small" != "$font_a" ]]; then
+            mode_center full "$(_texta_paint $P "font: ${font_small}" 1)"
+            mode_title "$font_small" "small" -centre full "setaf $P"
+        fi
+
+        if [[ -n "$font_big" && "$font_big" != "$font_a" && "$font_big" != "$font_small" ]]; then
+            mode_center full "$(_texta_paint $Y "font: ${font_big}" 1)"
+            mode_title "$font_big" "big" -centre full "setaf $Y"
+        fi
+
+        if [[ -n "$font_doom" ]]; then
+            mode_center full "$(_texta_paint $B "font: doom" 1)"
+            mode_title "$font_doom" "doom" -centre full "setaf $B2"
+        elif [[ -n "$font_digital" ]]; then
+            mode_center full "$(_texta_paint $B "font: digital" 1)"
+            mode_title "$font_digital" "digi" -centre full "setaf $B2"
+        fi
+
+        if [[ -n "$font_banner" ]]; then
+            mode_center full "$(_texta_paint $P "font: banner" 1)"
+            mode_title "$font_banner" "hi" -centre full "setaf $P2"
+        fi
+
+        # ── Colour on titles ──────────────────────────────────────────
+        mode_center full "$(_texta_paint $Y "title colour" 1)  $(_texta_paint 245 "5th arg: setaf N  (or raw ANSI)")"
+        mode_title "${font_small:-$demo_font}" "blue" -centre full "setaf $B"
+        mode_title "${font_small:-$demo_font}" "purp" -centre full "setaf $P"
+        mode_title "${font_small:-$demo_font}" "gold" -centre full "setaf $Y"
+
+        # ── Longer word + multi-word ──────────────────────────────────
+        mode_center full "$(_texta_paint $B "longer text" 1)  $(_texta_paint 245 "words still centre as a block")"
+        mode_title "${font_small:-$demo_font}" "texta" -centre full "setaf $P"
+        mode_title "${font_small:-$demo_font}" "ok" -left 2 "setaf $Y"
+        mode_title "${font_small:-$demo_font}" "go" -right 2 "setaf $B"
+
+        # Mini recipe strip for title
+        mode_center full "$(_texta_paint $Y "title recipes" 1)"
+        mode_left_right left 2 "$(_texta_paint $B "texta title ${font_a} \"App\" -centre full \"setaf $B\"")"
+        mode_left_right left 2 "$(_texta_paint $P "texta title ${font_b} \"App\" -left 4 \"setaf $P\"")"
+        mode_left_right left 2 "$(_texta_paint $Y "texta title ${font_c} \"App\" -right 2 \"setaf $Y\"")"
+        mode_left_right left 2 "$(_texta_paint $B "texta title slant \"Hi\" -centre full \"setaf 141\"")"
     elif $has_figlet; then
-        mode_center full "$(_texta_paint 6 "title")  $(_texta_paint 7 "(figlet font not resolved)")"
-        mode_center full "$(_texta_paint 3 "D E M O" 1)"
+        mode_center full "$(_texta_paint $P "(no usable figlet fonts found — try: figlet -I2)")"
+        mode_center full "$(_texta_paint $Y "D E M O" 1)"
     else
-        mode_center full "$(_texta_paint 6 "title")  $(_texta_paint 7 "(install figlet for block titles)")"
-        mode_center full "$(_texta_paint 3 "D E M O" 1)"
+        mode_center full "$(_texta_paint $P "(install figlet for block titles)")"
+        mode_center full "$(_texta_paint 245 "brew install figlet   ·   apt install figlet")"
+        mode_center full "$(_texta_paint $B "C")$(_texta_paint $P " O")$(_texta_paint $Y " L")$(_texta_paint $B " O")$(_texta_paint $P " R" 1)"
     fi
 
-    mode_repeat full "-" "setaf 4"
+    mode_repeat full "─" "setaf $P3"
 
     # ── Quick recipes ───────────────────────────────────────────────────
-    mode_center full "$(_texta_paint 3 "quick start" 1)"
-    mode_left_right left 2 "$(_texta_paint 7 "texta center full \"Hello\"")"
-    mode_left_right left 2 "$(_texta_paint 7 "texta edges \"<<\" \">>\" \" status \"")"
-    mode_left_right left 2 "$(_texta_paint 7 "texta repeat full \"-\" \"setaf 4\"")"
-    mode_left_right left 2 "$(_texta_paint 7 "texta title slant \"My App\" -centre full \"setaf 5\"")"
-    mode_left_right left 2 "$(_texta_paint 7 "texta -h")  $(_texta_paint 2 "full help")"
+    mode_center full "$(_texta_paint $Y "quick start" 1)"
+    mode_left_right left 2 "$(_texta_paint $B "texta center full \"Hello\"")"
+    mode_left_right left 2 "$(_texta_paint $P "texta edges \"<<\" \">>\" \" status \"")"
+    mode_left_right left 2 "$(_texta_paint $Y "texta edges \"│\" \"│\" \" status \" 4")  $(_texta_paint $P "← inset")"
+    mode_left_right left 2 "$(_texta_paint $B "texta repeat full \"─\" \"setaf $B\"")  $(_texta_paint 245 "← colour arg")"
+    mode_left_right left 2 "$(_texta_paint $P "texta title slant \"My App\" -centre full \"setaf $P\"")"
+    mode_left_right left 2 "$(_texta_paint $Y "texta title small \"L\" -left 2 \"setaf $B\"")  $(_texta_paint 245 "← -left")"
+    mode_left_right left 2 "$(_texta_paint $B "texta title small \"R\" -right 2 \"setaf $Y\"")  $(_texta_paint 245 "← -right")"
+    mode_left_right left 2 "$(_texta_paint $Y "texta center full \$'\\033[38;5;${Y}mHello\\033[0m'")  $(_texta_paint 245 "← raw ANSI")"
+    mode_left_right left 2 "$(_texta_paint $B "texta -h")  $(_texta_paint $W "full help")"
 
-    mode_repeat full "=" "setaf 6"
-    mode_center full "$(_texta_paint 7 "texta ${VERSION}  ·  modes work alone or inside your scripts")"
-    mode_edges "<<" ">>" " $(_texta_paint 5 "have fun laying out text") "
-    mode_repeat full "=" "setaf 6"
+    # ═══════════════════════════════════════════════════════════════════
+    # Finale — The Raven (Edgar Allan Poe, 1845) · public domain
+    # Colourful layout: title · edges · left · center · word-cycle paint
+    # ═══════════════════════════════════════════════════════════════════
+    mode_repeat full "═" "setaf $B"
+    mode_repeat full "─" "setaf $P"
+    mode_repeat full "·" "setaf $Y"
+
+    mode_center full "$(_texta_paint $Y "◆" 1) $(_texta_paint $P " poetry " 1)$(_texta_paint $Y "◆" 1)"
+    mode_center full "$(_texta_paint 245 "a texta colour · layout demonstration")"
+
+    if $has_figlet && [[ -n "${font_slant:-$demo_font}" ]]; then
+        mode_title "${font_slant:-$demo_font}" "Raven" -centre full "setaf $P"
+    else
+        mode_center full "$(_texta_paint $P "T H E   R A V E N" 1)"
+    fi
+
+    mode_center full "$(_texta_paint $B "Edgar Allan Poe" 1)$(_texta_paint $P "  ·  ")$(_texta_paint $Y "1845")"
+    mode_edges \
+        "$(_texta_paint $B "«")" \
+        "$(_texta_paint $Y "»")" \
+        " $(_texta_paint_cycle "Once upon a midnight dreary" 1) " \
+        2
+
+    mode_repeat full "─" "setaf $P3"
+
+    # Stanza I — continuous colour flow across lines
+    _TEXTA_CYCLE_I=0
+    mode_center full "$(_texta_paint $B "I" 1)"
+    _texta_verse_left "Once upon a midnight dreary, while I pondered, weak and weary,"
+    _texta_verse_left "Over many a quaint and curious volume of forgotten lore—"
+    _texta_verse_left "While I nodded, nearly napping, suddenly there came a tapping,"
+    _texta_verse_left "As of some one gently rapping, rapping at my chamber door."
+    _texta_verse_left "\"'Tis some visitor,\" I muttered, \"tapping at my chamber door—"
+    _texta_verse_left "Only this and nothing more."
+
+    mode_repeat full "·" "setaf $Y"
+
+    # Stanza II (excerpt)
+    mode_center full "$(_texta_paint $P "II" 1)"
+    _texta_verse_left "Ah, distinctly I remember it was in the bleak December;"
+    _texta_verse_left "And each separate dying ember wrought its ghost upon the floor."
+    _texta_verse_left "Eagerly I wished the morrow;—vainly I had sought to borrow"
+    _texta_verse_left "From my books surcease of sorrow—sorrow for the lost Lenore—"
+    _texta_verse_left "For the rare and radiant maiden whom the angels name Lenore—"
+    _texta_verse_left "Nameless here for evermore."
+
+    mode_repeat full "·" "setaf $B"
+
+    # The bird arrives — framed edges
+    mode_center full "$(_texta_paint $Y "VII" 1)  $(_texta_paint 245 "(the raven enters)")"
+    mode_edges \
+        "$(_texta_paint $B "│")" \
+        "$(_texta_paint $Y "│")" \
+        " $(_texta_paint $P "Open here I flung the shutter") "
+    mode_edges \
+        "$(_texta_paint $B "│")" \
+        "$(_texta_paint $Y "│")" \
+        " $(_texta_paint $B "when, with many a flirt and flutter") "
+    mode_edges \
+        "$(_texta_paint $P "│")" \
+        "$(_texta_paint $P "│")" \
+        " $(_texta_paint $Y "In there stepped a stately Raven") " \
+        2
+    mode_edges \
+        "$(_texta_paint $Y "│")" \
+        "$(_texta_paint $B "│")" \
+        " $(_texta_paint $W "of the saintly days of yore;" 1) " \
+        4
+
+    _texta_verse_left "Not the least obeisance made he; not a minute stopped or stayed he;"
+    _texta_verse_left "But, with mien of lord or lady, perched above my chamber door—"
+    _texta_verse_left "Perched upon a bust of Pallas just above my chamber door—"
+    _texta_verse_left "Perched, and sat, and nothing more."
+
+    mode_repeat full "─" "setaf $P"
+
+    # Famous exchange
+    mode_center full "$(_texta_paint $B "Tell me" 1)$(_texta_paint $P " what thy lordly name is")$(_texta_paint $Y " on the Night's Plutonian shore!")"
+    mode_center full "$(_texta_paint 245 "—")"
+
+    if $has_figlet && [[ -n "${font_small:-$demo_font}" ]]; then
+        mode_title "${font_small:-$demo_font}" "Nevermore" -centre full "setaf $Y"
+    else
+        mode_center full "$(_texta_paint $Y "N E V E R M O R E" 1)"
+    fi
+
+    local quoth_mid
+    quoth_mid=" $(_texta_paint $P "Quoth the Raven" 1) \"$(_texta_paint $Y "Nevermore" 1)\". "
+    mode_edges \
+        "$(_texta_paint $B "◆")" \
+        "$(_texta_paint $Y "◆")" \
+        "$quoth_mid" \
+        3
+
+    mode_repeat full "·" "setaf $Y"
+
+    # Closing stanza (final lines)
+    mode_center full "$(_texta_paint $P "XVIII" 1)  $(_texta_paint 245 "(close)")"
+    _texta_verse_left "And the Raven, never flitting, still is sitting, still is sitting"
+    _texta_verse_left "On the pallid bust of Pallas just above my chamber door;"
+    _texta_verse_left "And his eyes have all the seeming of a demon's that is dreaming,"
+    _texta_verse_left "And the lamp-light o'er him streaming throws his shadow on the floor;"
+    _texta_verse_left "And my soul from out that shadow that lies floating on the floor"
+    mode_center full "$(_texta_paint $B "Shall be lifted" 1)$(_texta_paint $P "—")$(_texta_paint $Y "nevermore!" 1)"
+
+    mode_repeat full "═" "setaf $B"
+    mode_edges \
+        "$(_texta_paint $P "«")" \
+        "$(_texta_paint $Y "»")" \
+        " $(_texta_paint_cycle "The Raven  ·  Edgar Allan Poe  ·  texta ${VERSION}" 1) "
+    mode_center full "$(_texta_paint 245 "layout + colour  ·  blue / purple / yellow  ·  public domain verse")"
+
+    mode_repeat full "·" "setaf $Y"
+    mode_repeat full "─" "setaf $P"
+    mode_repeat full "═" "setaf $B"
+    mode_center full "$(_texta_paint $W "texta ${VERSION}")$(_texta_paint $P "  ·  ")$(_texta_paint $B "modes work alone or inside your scripts")"
+    mode_edges \
+        "$(_texta_paint $B "<<")" \
+        "$(_texta_paint $Y ">>")" \
+        " $(_texta_paint_cycle "have fun laying out text" 1) " \
+        2
+    mode_repeat full "═" "setaf $B"
+    mode_repeat full "─" "setaf $P"
+    mode_repeat full "·" "setaf $Y"
     printf '\n'
 
     newline_count=$save_nl
@@ -444,17 +863,25 @@ resolve_color_arg() {
     COLOR_OUT=""
     [[ -z "$color_arg" ]] && return 0
 
-    # tput-style: "setaf 1", "setab 4", "bold", "smul", "sgr0"
+    # tput-style: "setaf 1", "setab 4", "bold", "smul", "sgr0" (0–255)
     if [[ "$color_arg" =~ ^(setaf|setab)[[:space:]]+([0-9]+)$ ]]; then
         cap=${BASH_REMATCH[1]}
         num=${BASH_REMATCH[2]}
         COLOR_OUT=$(_texta_tput_cap "$cap" "$num")
-        # Portable ANSI fallback for the basic 8 colours when tput is empty
-        if [[ -z "$COLOR_OUT" && "$num" =~ ^[0-7]$ ]]; then
-            if [[ "$cap" == "setaf" ]]; then
-                COLOR_OUT=$'\033['$((30 + num))'m'
-            else
-                COLOR_OUT=$'\033['$((40 + num))'m'
+        # ANSI fallback when tput is empty (basic 8 + xterm-256)
+        if [[ -z "$COLOR_OUT" ]]; then
+            if [[ "$num" =~ ^[0-7]$ ]]; then
+                if [[ "$cap" == "setaf" ]]; then
+                    COLOR_OUT=$'\033['$((30 + num))'m'
+                else
+                    COLOR_OUT=$'\033['$((40 + num))'m'
+                fi
+            elif (( num >= 0 && num <= 255 )); then
+                if [[ "$cap" == "setaf" ]]; then
+                    COLOR_OUT=$'\033[38;5;'"${num}"'m'
+                else
+                    COLOR_OUT=$'\033[48;5;'"${num}"'m'
+                fi
             fi
         fi
     elif [[ "$color_arg" == "bold" ]]; then
@@ -601,12 +1028,20 @@ mode_edges() {
     local left_string=$1
     local right_string=$2
     local middle_input=$3
+    local inset_arg=${4:-0}
     local middle_lines middle_string
     local left_width middle_width right_width total_available_space
-    local left_padding right_padding
+    local left_padding right_padding inset max_inset fit_max
 
     [[ -n "$left_string" && -n "$right_string" && -n "$middle_input" ]] \
         || die "edges requires left_string, right_string, and middle_input."
+
+    # Optional 4th arg: pull both rails inward by N columns.
+    # Range: 0 … display width of the content (clamped per line).
+    if [[ -z "$inset_arg" ]]; then
+        inset_arg=0
+    fi
+    is_nonneg_int "$inset_arg" || die "edges inset must be a non-negative integer (0 … content length)."
 
     _texta_init_width
     middle_lines=$(read_text_source "$middle_input")
@@ -619,7 +1054,18 @@ mode_edges() {
         left_width=$(display_width "$left_string")
         middle_width=$(display_width "$middle_string")
         right_width=$(display_width "$right_string")
-        total_available_space=$((screen_width - left_width - right_width))
+
+        # Max inset = content length (user API). Also never overflow the line.
+        max_inset=$middle_width
+        fit_max=$(( (screen_width - left_width - right_width - middle_width) / 2 ))
+        (( fit_max < 0 )) && fit_max=0
+        (( max_inset > fit_max )) && max_inset=$fit_max
+
+        inset=$inset_arg
+        (( inset > max_inset )) && inset=$max_inset
+        (( inset < 0 )) && inset=0
+
+        total_available_space=$((screen_width - left_width - right_width - 2 * inset))
         if (( total_available_space < 0 )); then
             total_available_space=0
         fi
@@ -634,18 +1080,21 @@ mode_edges() {
             right_padding=$((total_available_space - left_padding - middle_width))
             (( right_padding < 0 )) && right_padding=0
         fi
-        debug "edges: width=$screen_width L=$left_width M=$middle_width R=$right_width padL=$left_padding padR=$right_padding"
+        debug "edges: width=$screen_width inset=$inset (req=$inset_arg max=$max_inset) L=$left_width M=$middle_width R=$right_width padL=$left_padding padR=$right_padding"
         if $first; then
             first=false
         else
             printf '\n'
         fi
-        printf '%s%*s%s%*s%s' \
+        # [outer inset][left][pad][middle][pad][right][outer inset]
+        printf '%*s%s%*s%s%*s%s%*s' \
+            "$inset" '' \
             "$left_string" \
             "$left_padding" '' \
             "$middle_string" \
             "$right_padding" '' \
-            "$right_string"
+            "$right_string" \
+            "$inset" ''
     done <<< "$middle_lines"
     emit_newlines
 }
@@ -800,7 +1249,7 @@ main() {
             mode_repeat "$RESOLVED_A" "$RESOLVED_B" "${RESOLVED_C:-}"
             ;;
         edges)
-            mode_edges "${1:-}" "${2:-}" "${3:-}"
+            mode_edges "${1:-}" "${2:-}" "${3:-}" "${4:-0}"
             ;;
         title)
             if ! $has_figlet; then
